@@ -19,8 +19,9 @@ import os
 from pathlib import Path
 import socket
 import sys
+import time
 
-from .processes import bind_parent_lifetime
+from .processes import AUTHORIZE_MOTION, bind_parent_lifetime
 
 
 def main():
@@ -28,6 +29,7 @@ def main():
     parser.add_argument('kind', choices=('bridge', 'adapter', 'source', 'teleop'))
     parser.add_argument('--control-dir', type=Path, required=True)
     parser.add_argument('--parent', type=int, required=True)
+    parser.add_argument('--started-ns', type=int, required=True)
     parser.add_argument('--report-fd', type=int)
     parser.add_argument('--port')
     parser.add_argument('--source', choices=('nav2', 'teleop'))
@@ -43,30 +45,59 @@ def main():
     if channel is not None:
         channel.setblocking(False)
 
-    def report(state):
+    def send(**message):
+        if channel is None:
+            return True
         try:
-            channel.send(json.dumps(state, allow_nan=False, separators=(',', ':')).encode())
+            channel.send(json.dumps(message, allow_nan=False, separators=(',', ':')).encode())
         except BlockingIOError:
-            pass
+            return False
         except ConnectionRefusedError:
             # The supervisor has closed its channel. Run the existing shutdown path.
             raise KeyboardInterrupt from None
+        return True
 
+    def startup(phase):
+        elapsed = (time.monotonic_ns() - args.started_ns) / 1e9
+        print(f'{args.kind} startup +{elapsed:.3f}s: {phase}', flush=True)
+        send(phase=phase)
+
+    first_report = True
+
+    def report(state):
+        nonlocal first_report
+        if send(at_ns=time.monotonic_ns(), status=state) and first_report:
+            startup('first status reported')
+            first_report = False
+
+    def motion_gate():
+        try:
+            command = channel.recv(64)
+        except BlockingIOError:
+            return False
+        if command != AUTHORIZE_MOTION:
+            raise RuntimeError('Unexpected Adapter motion authorization message')
+        return True
+
+    startup('Python worker entered; importing control modules')
     session = os.environ.pop('AMR_BRINGUP_SESSION', '')
     sys.path.insert(0, str(args.control_dir))
     if args.kind == 'bridge':
         from amr_ros2_bridge_v3_2 import Limits
         from amr_ros2_bridge_v3_3 import run_ros
+        startup('control imports complete')
         return run_ros(args.port, 'ground' if args.source else None, args.source, args.seconds,
-                       Limits(), True, observer=report, stationary_shutdown=True)
+                       Limits(), True, observer=report, stationary_shutdown=True, startup=startup)
 
     from amr_ground_protocol import token_valid
     if not token_valid(session):
         raise ValueError('Managed worker requires the current bridge session')
     if args.kind == 'adapter':
         from tools.amr_cmd_vel_adapter import run_ros
+        startup('control imports complete')
         return run_ros(session, args.source, True, stationary_check=args.stationary,
-                       laptop=args.peer, observer=report)
+                       laptop=args.peer, observer=report, startup=startup,
+                       motion_gate=None if args.stationary else motion_gate)
     if args.kind == 'source':
         from tools.amr_nav2_source import run
         return run(session, args.peer, args.library, args.tolerance)

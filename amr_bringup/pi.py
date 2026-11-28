@@ -16,6 +16,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -26,9 +27,14 @@ from .processes import Lines, Worker, bind_parent_lifetime
 from .settings import MODES, lock_launch, runtime_dir
 
 STARTUP_SECONDS = 30.
+ADAPTER_FIRST_STATUS_SECONDS = 5.
 STATIONARY_SECONDS = 120.
 STATUS_GAP = 1.
 LEASE_SECONDS = 2.
+
+
+def session_token(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{32}', value) is not None
 
 
 def stationary(status):
@@ -48,10 +54,11 @@ class Authority:
         self.nav2 = self.source == 'nav2'
         self.bridge = self.adapter = None
         self.bridge_status = self.adapter_status = {}
-        self.bridge_at = self.adapter_at = None
+        self.bridge_session = self.adapter_activation = None
         self.started = self.stationary_since = self.session = None
         self.enabled_at = None
         self.ready = self.passed = False
+        self.release_requested = self.authorized = False
         self.stage = None
         self.sequence = 0
         self.next_report = 0.
@@ -61,9 +68,10 @@ class Authority:
         self.stage = stage
         self.sequence += 1
         self.bridge_status, self.adapter_status = {}, {}
-        self.bridge_at = self.adapter_at = None
+        self.bridge_session = self.adapter_activation = None
         self.stationary_since = self.session = None
         self.ready = self.passed = False
+        self.release_requested = self.authorized = False
         self.started = time.monotonic()
         self.next_report = 0.
         arguments = ['--port', str(self.args.port)]
@@ -76,8 +84,7 @@ class Authority:
     def enable(self, session):
         if self.stage == 'passive' or self.adapter or not self.session or session != self.session:
             raise ValueError('Activation does not match the current staged bridge session')
-        fresh = self.bridge_at is not None and time.monotonic() - self.bridge_at < STATUS_GAP
-        if not fresh or not stationary(self.bridge_status):
+        if not self.bridge.status_fresh(STATUS_GAP) or not stationary(self.bridge_status):
             raise RuntimeError('Bridge has no fresh stationary STOP verification')
         arguments = ['--source', self.source]
         if self.stage == 'stationary':
@@ -87,8 +94,51 @@ class Authority:
         self.adapter = Worker('Adapter', 'adapter', self.args.control_dir,
                               self.args.log_dir / f'{self.sequence}-{self.stage}-adapter.log',
                               arguments=arguments, reports=True, session=self.session)
-        self.adapter_at = self.enabled_at = time.monotonic()
+        self.enabled_at = time.monotonic()
         self.ready = False
+
+    def validate_bridge(self, status):
+        if status.get('fault_latched') or status.get('firmware_fault'):
+            reason = status.get('fault_reason') or status.get('firmware_fault_reason')
+            self.bridge.fail(f'reported fault: {reason}')
+        passive = self.stage == 'passive'
+        session = status.get('session_id')
+        if (status.get('version') != '3.3'
+                or status.get('bridge_mode') != ('read-only' if passive else 'ground')
+                or status.get('command_source') != (None if passive else self.source)
+                or 'session_id' not in status or (session is not None if passive
+                                                  else not session_token(session))
+                or (self.bridge_session is not None and session != self.bridge_session)):
+            self.bridge.fail('reported an invalid startup mode or unexpected session')
+        self.bridge_session = session
+
+    def validate_adapter(self, status):
+        if status.get('fault') or status.get('remote_inhibited'):
+            reason = status.get('fault') or 'pre-ARM remote clock proof expired'
+            self.adapter.fail(f'reported fault: {reason}')
+        activation = status.get('activation')
+        if (not session_token(self.session) or status.get('session_id') != self.session
+                or not session_token(activation)
+                or (self.adapter_activation is not None
+                    and activation != self.adapter_activation)):
+            self.adapter.fail('reported an unexpected session or activation')
+        flags = ('ready', 'remote_clock', 'remote_inhibited', 'motion_enabled')
+        if any(type(status.get(key)) is not bool for key in flags):
+            self.adapter.fail('reported invalid status flags')
+        if self.authorized and not status['motion_enabled']:
+            self.adapter.fail('reported loss of motion authorization')
+        if status['motion_enabled'] and not self.release_requested:
+            self.adapter.fail('reported motion enabled before supervisory release')
+        self.adapter_activation = activation
+
+    def ownership(self):
+        local = self.bridge_status.get('clock_status') == 'VERIFIED'
+        owned = (self.bridge_status.get('authority_state') == 'OWNED' and local
+                 and self.adapter_activation is not None
+                 and self.bridge_status.get('adapter_activation') == self.adapter_activation
+                 and self.adapter_status.get('ready') is True)
+        remote = self.adapter_status.get('remote_clock') is True
+        return local, owned, remote
 
     def stop(self):
         # Revoke forwarding and request the Bridge's existing verified UART STOP immediately.
@@ -113,53 +163,30 @@ class Authority:
 
     def poll(self, channel):
         now = time.monotonic()
-        self.bridge.check()
-        status = self.bridge.read()
+        status = self.bridge.poll_status(STARTUP_SECONDS, STATUS_GAP, self.validate_bridge)
         if status is not None:
             self.bridge_status = status
-            self.bridge_at = now
-        if self.bridge_status.get('fault_latched'):
-            reason = self.bridge_status.get('fault_reason')
-            raise RuntimeError(f'Bridge fault: {reason}. See {self.bridge.log}')
-        if (now - self.bridge_at >= STATUS_GAP if self.bridge_at is not None
-                else now - self.started >= STARTUP_SECONDS):
-            raise RuntimeError(f'Bridge status missing or stale. See {self.bridge.log}')
         stopped = stationary(self.bridge_status)
         if self.stage != 'passive' and self.session is None and stopped:
-            session = self.bridge_status.get('session_id')
-            if not isinstance(session, str) or len(session) != 32:
-                raise RuntimeError('Bridge did not create a fresh session')
-            self.session = session
-            self.event(channel, 'staged', stage=self.stage, session=session)
-        local = self.bridge_status.get('clock_status') == 'VERIFIED'
-        remote = False
-        owned = False
+            self.session = self.bridge_session
+            self.event(channel, 'staged', stage=self.stage, session=self.session)
         if self.adapter is not None:
-            self.adapter.check()
-            status = self.adapter.read()
+            status = self.adapter.poll_status(ADAPTER_FIRST_STATUS_SECONDS, STATUS_GAP,
+                                              self.validate_adapter)
             if status is not None:
                 self.adapter_status = status
-                self.adapter_at = now
-            if now - self.adapter_at >= STATUS_GAP:
-                raise RuntimeError(f'Adapter status missing or stale. See {self.adapter.log}')
-            if self.adapter_status.get('fault') or self.adapter_status.get('remote_inhibited'):
-                reason = self.adapter_status.get('fault') or 'pre-ARM remote clock proof expired'
-                raise RuntimeError(f'Adapter fault: {reason}. See {self.adapter.log}')
-            if self.adapter_status and self.adapter_status.get('session_id') != self.session:
-                raise RuntimeError('Adapter reported an unexpected session')
-            activation = self.adapter_status.get('activation')
-            owned = (self.bridge_status.get('authority_state') == 'OWNED' and local and activation
-                     and self.adapter_status.get('ready') is True
-                     and self.bridge_status.get('adapter_activation') == activation)
-            remote = self.adapter_status.get('remote_clock') is True
+        local, owned, remote = self.ownership()
+        if self.adapter is not None:
             verified = owned and (remote or not self.nav2)
             if stopped and verified and not self.ready:
                 self.ready = True
                 self.stationary_since = now
                 self.event(channel, 'owned', stage=self.stage)
             if not self.ready and now - self.enabled_at >= STARTUP_SECONDS:
-                raise RuntimeError('Missing verified STOP, publisher ownership or clock proof. '
-                                   f'See {self.adapter.log}')
+                self.adapter.fail('could not verify STOP, publisher ownership or clock proof')
+            if not self.authorized and self.adapter_status.get('motion_enabled') is True:
+                self.authorized = True
+                self.event(channel, 'authorized')
             if self.ready and self.stage == 'stationary':
                 if not stopped or not verified:
                     raise RuntimeError('Stationary check lost verified STOP, ownership or clock')
@@ -183,13 +210,12 @@ class Authority:
         state = self.bridge_status.get('state', 'pending')
         uart = 'linked' if self.bridge_status.get('uart_link_ready') else 'pending'
         adapter = 'owned' if owned else 'waiting' if self.adapter else 'off'
+        if self.adapter is not None and self.adapter.status_ns is None:
+            adapter = f'starting ({self.adapter.phase})'
         stop = 'verified' if stopped else 'unverified'
         authorization = 'DISABLED'
-        if self.adapter and self.stage == 'motion':
-            if not self.ready:
-                authorization = 'WAITING FOR PROOF'
-            else:
-                authorization = state if owned and (remote or not self.nav2) else 'INHIBITED'
+        if self.authorized:
+            authorization = state if owned and (remote or not self.nav2) else 'INHIBITED'
         return (
             f'{self.stage}: UART/ESP32={uart}, Bridge={state}, Adapter={adapter}, '
             f'clock local={"verified" if local else "pending"}, '
@@ -210,6 +236,14 @@ class Authority:
             self.start('motion')
         elif command == 'enable':
             self.enable(message.get('session'))
+        elif (command == 'authorize' and self.stage == 'motion' and self.ready
+              and not self.release_requested and message.get('session') == self.session):
+            _, owned, remote = self.ownership()
+            if not (self.bridge.status_fresh(STATUS_GAP) and self.adapter.status_fresh(STATUS_GAP)
+                    and stationary(self.bridge_status) and owned and (remote or not self.nav2)):
+                raise RuntimeError('Release requires verified ownership, clock and STOP')
+            self.adapter.authorize()
+            self.release_requested = True
         else:
             raise ValueError('Unexpected or out-of-sequence activation request')
 
@@ -227,6 +261,7 @@ def serve(args):
         try:
             authority.start('passive')
             while True:
+                authority.poll(channel)
                 if connection is None and select.select([server], [], [], .04)[0]:
                     connection, _ = server.accept()
                     connection.settimeout(.2)
@@ -243,6 +278,8 @@ def serve(args):
                         if message is not None:
                             if message.get('command') == 'close':
                                 if authority.stage != 'passive':
+                                    authority.stop()
+                                    channel.send(event='stopped')
                                     break
                                 connection.close()
                                 connection = channel = None
@@ -252,13 +289,12 @@ def serve(args):
                             lease_at = time.monotonic()
                         if time.monotonic() - lease_at >= LEASE_SECONDS:
                             raise EOFError('Activation lease expired')
-                    except (EOFError, OSError):
+                    except (EOFError, OSError) as exc:
                         connection.close()
                         connection = channel = None
                         if authority.stage != 'passive':
-                            raise RuntimeError('Activation disconnected. Motion inhibited, '
-                                               'shutting down Pi bringup.') from None
-                authority.poll(channel)
+                            raise RuntimeError(f'Activation link failed: {exc}. '
+                                               'Motion inhibited, shutting down Pi.') from None
         except KeyboardInterrupt:
             pass
         except (OSError, RuntimeError, ValueError) as exc:

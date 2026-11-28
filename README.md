@@ -1,7 +1,9 @@
 ## Physical AMR bringup
 
 See [Quick Start](QUICK_START.md) for ROS 2 Humble startup and activation. The
-[audit and deployment guide](docs/PHASE_6F1.md) covers both repositories, and
+[Phase 6F.2 reliability and deployment guide](docs/PHASE_6F2.md) covers the
+incremental update for both repositories. The [Phase 6F.1 audit](docs/PHASE_6F1.md)
+documents the original split-domain architecture, and
 [troubleshooting](docs/TROUBLESHOOTING.md) lists component logs.
 
 ## Robot Package Template

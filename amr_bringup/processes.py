@@ -21,6 +21,10 @@ import signal
 import socket
 import subprocess
 import sys
+import time
+
+
+AUTHORIZE_MOTION = b'authorize_motion'
 
 
 def bind_parent_lifetime(parent):
@@ -65,8 +69,12 @@ class Worker:
         self.channel = None
         child = None
         self.interrupted = False
+        self.started_ns = time.monotonic_ns()
+        self.status_ns = None
+        self.phase = 'Python worker entry not observed'
         command = [sys.executable, '-Bu', '-m', 'amr_bringup.worker', kind,
-                   '--control-dir', str(control_dir), '--parent', str(os.getpid()), *arguments]
+                   '--control-dir', str(control_dir), '--parent', str(os.getpid()),
+                   '--started-ns', str(self.started_ns), *arguments]
         environment = dict(os.environ)
         environment.pop('AMR_BRINGUP_SESSION', None)
         if session is not None:
@@ -91,18 +99,56 @@ class Worker:
             if child is not None:
                 child.close()
 
-    def read(self):
+    def poll_status(self, startup_gap, runtime_gap, validate):
+        self.check()
         latest = None
         while True:
             try:
-                latest = json.loads(self.channel.recv(8192))
+                message = json.loads(self.channel.recv(8192))
             except BlockingIOError:
-                return latest
+                break
+            if 'phase' in message:
+                self.phase = message['phase']
+                continue
+            stamp, status = message.get('at_ns'), message.get('status')
+            if not isinstance(status, dict):
+                self.fail('reported an invalid status message')
+            validate(status)
+            now = time.monotonic_ns()
+            if type(stamp) is not int or not self.started_ns <= stamp <= now:
+                self.fail('invalid monotonic status timestamp')
+            if self.status_ns is None and stamp - self.started_ns >= startup_gap * 1e9:
+                self.fail(f'first status exceeded the {startup_gap:g} s startup deadline')
+            if (now - stamp >= runtime_gap * 1e9 or
+                    (self.status_ns is not None and
+                     not 0 < stamp - self.status_ns < runtime_gap * 1e9)):
+                self.fail(f'stale or out-of-order status (runtime deadline {runtime_gap:g} s)')
+            self.status_ns, latest = stamp, status
+        self.check()
+        now = time.monotonic_ns()
+        if self.status_ns is None and now - self.started_ns >= startup_gap * 1e9:
+            self.fail(f'no first valid status within {startup_gap:g} s of startup')
+        if self.status_ns is not None and now - self.status_ns >= runtime_gap * 1e9:
+            self.fail(f'runtime status missing for {runtime_gap:g} s after initialization')
+        return latest
+
+    def authorize(self):
+        self.channel.send(AUTHORIZE_MOTION)
+
+    def status_fresh(self, runtime_gap):
+        return (self.status_ns is not None and
+                time.monotonic_ns() - self.status_ns < runtime_gap * 1e9)
+
+    def fail(self, reason):
+        elapsed = (time.monotonic_ns() - self.started_ns) / 1e9
+        empty = ' (empty)' if not self.log.stat().st_size else ''
+        raise RuntimeError(f'{self.name} PID {self.process.pid} {reason} after {elapsed:.2f} s. '
+                           f'Last stage: {self.phase}. See {self.log}{empty}')
 
     def check(self):
         code = self.process.poll()
         if code is not None:
-            raise RuntimeError(f'{self.name} exited ({code}). See {self.log}')
+            self.fail(f'exited ({code})')
 
     def interrupt(self):
         if not self.interrupted and self.process.poll() is None:

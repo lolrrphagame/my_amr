@@ -269,7 +269,10 @@ def run(args):
             return
 
         console, slave = pty.openpty()
-        operator = subprocess.Popen(['ros2', 'run', 'my_amr', 'activate'], env=env, stdin=slave,
+        activate = ['ros2', 'run', 'my_amr', 'activate']
+        if args.stationary_only:
+            activate.extend(['--stationary-only', '--refine-amcl'])
+        operator = subprocess.Popen(activate, env=env, stdin=slave,
                                     stdout=slave, stderr=slave, start_new_session=True)
         os.close(slave)
         output = bytearray()
@@ -290,6 +293,19 @@ def run(args):
             expect('Type VERIFY_STATIONARY:', 40.)
             assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
             os.write(console, b'VERIFY_STATIONARY\n')
+            if args.stationary_only:
+                expect('Type VERIFY_ALIGNMENT:', 40.)
+                assert b'Observed a new AMCL pose after the no-motion request' in output
+                os.write(console, b'VERIFY_ALIGNMENT\n')
+                expect('Final STOP and stationary feedback verified on the Pi.', 300.)
+                assert 'ACTIVATE_MOTION' not in output.decode()
+                assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
+                assert not uart.firmware.armed and not uart.firmware.running
+                assert robot.wait(10.) == 0
+                assert operator.wait(10.) == 0
+                print('PASS AMCL update, stationary-only preflight and final verified STOP',
+                      flush=True)
+                return
             expect('Stationary verification passed.', 300.)
             assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
             expect('Type ACTIVATE_MOTION:', 160.)
@@ -349,6 +365,7 @@ if __name__ == '__main__':
                             default=Path('~/dev_ws/install/setup.bash').expanduser())
         parser.add_argument('--rviz', action='store_true')
         parser.add_argument('--startup-only', action='store_true')
+        parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),
                             metavar='PUBLIC_DOMAIN')
         parser.add_argument('--x', type=int, default=1156)
