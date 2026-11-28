@@ -1,3 +1,9 @@
+## Physical AMR bringup
+
+See [Quick Start](QUICK_START.md) for ROS 2 Humble startup and activation. The
+[audit and deployment guide](docs/PHASE_6F1.md) covers both repositories, and
+[troubleshooting](docs/TROUBLESHOOTING.md) lists component logs.
+
 ## Robot Package Template
 
 This is a GitHub template. You can make your own copy by clicking the green "Use this template" button.

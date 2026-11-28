@@ -1,0 +1,15 @@
+public_domain: 42
+private_domain: 43
+pi: 192.168.50.11
+laptop: 192.168.50.10
+ssh_user: ubuntu
+pi_setup: ~/robot_ws/install/setup.bash
+pi_control: ~/amr_uart_v33
+laptop_control: ~/amr_phase_v3_work/ESP32_AMR
+serial_port: /dev/serial0
+lidar_port: /dev/ttyUSB0
+lidar_baud: 115200
+# Default to the driver's Sensitivity selection on the working Pi.
+lidar_scan_mode: ''
+session_seconds: 30
+map: ~/dev_ws/maps/amr_home_trial_01.yaml

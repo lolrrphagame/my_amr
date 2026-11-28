@@ -1,0 +1,181 @@
+# Copyright 2026 TanLoc
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Public ROS graph and measurement checks shared by launch and activation."""
+import argparse
+from collections import Counter
+import math
+import os
+from pathlib import Path
+import sys
+import time
+
+from .settings import MODES, yaml_mapping
+
+NAV_NODES = ('map_server', 'amcl', 'controller_server', 'smoother_server', 'planner_server',
+             'behavior_server', 'bt_navigator', 'waypoint_follower', 'velocity_smoother')
+
+
+class PublicHealth:
+    def __init__(self, mode, amcl_params, control_dir):
+        sys.path.insert(0, str(control_dir))
+        from tools.amr_nav2_source import FeedbackWindow
+        from action_msgs.msg import GoalStatus, GoalStatusArray
+        from lifecycle_msgs.msg import State
+        from lifecycle_msgs.srv import GetState
+        from nav2_msgs.action import NavigateToPose
+        from rcl_interfaces.msg import ParameterType
+        from rcl_interfaces.srv import GetParameters
+        import rclpy
+        from rclpy.action import ActionClient
+        from rclpy.qos import qos_profile_action_status_default
+        from tf2_ros import Buffer, TransformListener
+
+        self.rclpy, self.mode = rclpy, mode
+        self.navigation = mode == 'navigation'
+        rclpy.init(args=[])
+        self.node = rclpy.create_node('amr_bringup_readiness_' + str(os.getpid()))
+        self.tolerance = None
+        initial = 0.
+        if self.navigation:
+            amcl = yaml_mapping(amcl_params)['amcl']['ros__parameters']
+            initial = float(amcl['transform_tolerance'])
+        self.health = FeedbackWindow(initial)
+        self.health.subscribe(self.node)
+        self.tf = Buffer()
+        self.listener = TransformListener(self.tf, self.node, spin_thread=False)
+        self.lifecycle = {name: self.node.create_client(GetState, f'/{name}/get_state')
+                          for name in NAV_NODES} if self.navigation else {}
+        self.pending = {}
+        self.active = {}
+        self.next_query = 0.
+        self.active_id = State.PRIMARY_STATE_ACTIVE
+        self.request = GetState.Request
+        self.get_params = GetParameters.Request
+        self.double_parameter = ParameterType.PARAMETER_DOUBLE
+        self.params = None
+        self.action = None
+        self.unresolved_goals = False
+        if self.navigation:
+            self.params = self.node.create_client(GetParameters, '/amcl/get_parameters')
+            self.action = ActionClient(self.node, NavigateToPose, '/navigate_to_pose')
+
+            def observe_goals(message):
+                self.unresolved_goals = any(state.status in (
+                    GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+                    GoalStatus.STATUS_CANCELING) for state in message.status_list)
+            self.node.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status',
+                                          observe_goals, qos_profile_action_status_default)
+
+    def loop(self, timeout=.02):
+        self.rclpy.spin_once(self.node, timeout_sec=timeout)
+        now = time.monotonic()
+        for key, (future, sent) in list(self.pending.items()):
+            if future.done():
+                del self.pending[key]
+                result = future.result()
+                if key == 'tolerance':
+                    parameter = result.values[0]
+                    value = parameter.double_value
+                    if parameter.type == self.double_parameter and 0 <= value < math.inf:
+                        if self.health.amcl_offset != round(value * 1e9):
+                            self.health.amcl_offset = round(value * 1e9)
+                            self.health.stamps['localization'] = 0
+                        self.tolerance = value
+                else:
+                    self.active[key] = (result.current_state.id == self.active_id, now)
+            elif now - sent >= 2.:
+                future.cancel()
+                del self.pending[key]
+        if now >= self.next_query:
+            self.next_query = now + .5
+            for key, client in self.lifecycle.items():
+                if key not in self.pending and client.service_is_ready():
+                    self.pending[key] = (client.call_async(self.request()), now)
+            if self.params and self.params.service_is_ready() and 'tolerance' not in self.pending:
+                request = self.get_params(names=['transform_tolerance'])
+                self.pending['tolerance'] = (self.params.call_async(request), now)
+
+    def failures(self):
+        from rclpy.time import Time
+
+        wall = time.time_ns()
+        now = time.monotonic()
+        result = []
+        expected = ('robot_state_publisher',)
+        if self.navigation:
+            expected += NAV_NODES
+        elif self.mode == 'mapping':
+            expected += ('slam_toolbox',)
+        nodes = Counter(self.node.get_node_names_and_namespaces())
+        for name in expected:
+            if nodes[(name, '/')] > 1:
+                result.append(f'duplicate /{name} nodes')
+        names = {'/scan': 'LiDAR', '/joint_states': 'joint telemetry', '/odom': 'odometry'}
+        for topic, label in names.items():
+            count = self.node.count_publishers(topic)
+            if count != 1:
+                result.append(f'{label} has {count} publishers on {topic} (expected one)')
+        for sensor in self.health.failures(wall):
+            if sensor == 'localization' and not self.navigation:
+                continue
+            result.append(self.health.describe(sensor, wall))
+        frame = 'map' if self.mode != 'teleop' else 'odom'
+        if not self.tf.can_transform(frame, 'laser_frame', Time()):
+            result.append(f'TF {frame} → laser_frame missing')
+        if self.navigation:
+            inactive = [name for name in self.lifecycle if not (
+                self.active.get(name, (False, 0.))[0] and now - self.active[name][1] < 2.)]
+            if inactive:
+                result.append('inactive/unconfirmed lifecycle: ' + ', '.join(inactive))
+            if self.tolerance is None:
+                result.append('live AMCL transform_tolerance unavailable')
+            if not self.action.server_is_ready():
+                result.append('NavigateToPose action unavailable')
+            endpoints = self.node.get_publishers_info_by_topic('/amr/nav2_cmd_vel')
+            owners = [(endpoint.node_namespace, endpoint.node_name) for endpoint in endpoints]
+            if owners != [('/', 'controller_server')]:
+                result.append('expected exactly one /controller_server on /amr/nav2_cmd_vel')
+        return result
+
+    def close(self):
+        self.node.destroy_node()
+        self.rclpy.try_shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mode', choices=MODES, required=True)
+    parser.add_argument('--amcl-params', required=True)
+    parser.add_argument('--control-dir', type=Path, required=True)
+    args = parser.parse_args()
+    health = PublicHealth(args.mode, args.amcl_params, args.control_dir)
+    next_report = 0.
+    try:
+        while health.rclpy.ok():
+            health.loop()
+            now = time.monotonic()
+            if now >= next_report:
+                next_report = now + 5.
+                failures = health.failures()
+                if failures:
+                    print('Public readiness pending — ' + '; '.join(failures), flush=True)
+                else:
+                    print('Public feedback verified — LiDAR, joint telemetry, odometry, TF'
+                          + (', AMCL and Nav2 lifecycle active, NavigateToPose available.'
+                             if health.navigation else '.'), flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        health.close()
