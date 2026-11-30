@@ -32,6 +32,7 @@ class PublicHealth:
         sys.path.insert(0, str(control_dir))
         from tools.amr_nav2_source import FeedbackWindow
         from action_msgs.msg import GoalStatus, GoalStatusArray
+        from action_msgs.srv import CancelGoal
         from lifecycle_msgs.msg import State
         from lifecycle_msgs.srv import GetState
         from nav2_msgs.action import NavigateToPose
@@ -68,9 +69,9 @@ class PublicHealth:
         self.double_parameter = ParameterType.PARAMETER_DOUBLE
         self.params = None
         self.action = None
-        self.unresolved_goals = False
-        self.goal_ids = set()
-        self.other_goal = False
+        self.active_goals = {}
+        self.cancel_clients = {}
+        self.cancel_request = CancelGoal.Request
         if self.navigation:
             self.params = self.node.create_client(GetParameters, '/amcl/get_parameters')
             self.action = ActionClient(self.node, NavigateToPose, NAV2_ACTION)
@@ -78,20 +79,32 @@ class PublicHealth:
             active_statuses = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
                                GoalStatus.STATUS_CANCELING)
 
-            def observe_goals(message):
-                self.goal_ids = {bytes(state.goal_info.goal_id.uuid).hex()
-                                 for state in message.status_list
-                                 if state.status in active_statuses}
-                self.unresolved_goals = bool(self.goal_ids)
+            def observe_goals(message, name):
+                self.active_goals[name] = any(state.status in active_statuses
+                                              for state in message.status_list)
 
-            def observe_other(message):
-                self.other_goal = any(state.status in active_statuses
-                                      for state in message.status_list)
+            for name in ('/follow_waypoints', NAV2_ACTION, NAV2_MULTI_ACTION, '/follow_path'):
+                self.node.create_subscription(
+                    GoalStatusArray, name + '/_action/status',
+                    lambda message, action=name: observe_goals(message, action),
+                    qos_profile_action_status_default)
+                self.cancel_clients[name] = self.node.create_client(
+                    CancelGoal, name + '/_action/cancel_goal')
 
-            self.node.create_subscription(GoalStatusArray, NAV2_ACTION + '/_action/status',
-                                          observe_goals, qos_profile_action_status_default)
-            self.node.create_subscription(GoalStatusArray, NAV2_MULTI_ACTION + '/_action/status',
-                                          observe_other, qos_profile_action_status_default)
+    @property
+    def unresolved_goals(self):
+        return any(self.active_goals.values())
+
+    def cancel_goals(self):
+        # The BT cancels its own controller goal. Canceling the child first
+        # can make the parent interpret its termination as normal completion.
+        navigating = any(self.active_goals.get(name)
+                         for name in (NAV2_ACTION, NAV2_MULTI_ACTION))
+        for name, client in self.cancel_clients.items():
+            if name == '/follow_path' and navigating:
+                continue
+            if client.service_is_ready():
+                client.call_async(self.cancel_request())
 
     def loop(self, timeout=.02):
         self.rclpy.spin_once(self.node, timeout_sec=timeout)

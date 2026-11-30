@@ -27,8 +27,8 @@ from ament_index_python.packages import get_package_share_directory
 import yaml
 
 MODES = ('navigation', 'mapping', 'teleop')
-NAV2_ACTION = '/amr/navigate_to_pose'
-NAV2_MULTI_ACTION = '/amr/navigate_through_poses'
+NAV2_ACTION = '/navigate_to_pose'
+NAV2_MULTI_ACTION = '/navigate_through_poses'
 SHARE = Path(get_package_share_directory('my_amr'))
 DEFAULT_CONFIG = SHARE / 'config/bringup.yaml'
 OPERATOR_CONFIG = Path.home() / '.config/my_amr/phase6f1.yaml'
@@ -39,8 +39,7 @@ FILES = {
     'slam_params': SHARE / 'config/slam_amr.yaml',
 }
 PUBLIC_ARGUMENTS = ('public_domain', 'private_domain', 'pi', 'laptop', 'control_dir')
-ROBOT_ARGUMENTS = ('serial_port', 'lidar_port', 'lidar_baud', 'lidar_scan_mode', 'session_seconds',
-                   'navigation_session_seconds')
+ROBOT_ARGUMENTS = ('serial_port', 'lidar_port', 'lidar_baud', 'lidar_scan_mode', 'session_seconds')
 NAV_ARGUMENTS = ('map', 'amcl_params', 'nav2_params', 'nav_bt')
 
 
@@ -119,12 +118,8 @@ def configuration(path, mode, role, overrides=None):
             raise ValueError('LiDAR and ESP32 must use different serial devices')
         settings['lidar_baud'] = int(settings['lidar_baud'])
         settings['session_seconds'] = float(settings['session_seconds'])
-        settings['navigation_session_seconds'] = float(settings['navigation_session_seconds'])
         if settings['lidar_baud'] <= 0 or not 1 <= settings['session_seconds'] <= 120:
             raise ValueError('Invalid LiDAR baud rate or session duration (1 to 120 seconds)')
-        if not settings['session_seconds'] <= settings['navigation_session_seconds'] <= 300:
-            raise ValueError('Navigation authorization must be at least one Goal budget '
-                             'and at most 300 seconds')
     if role == 'laptop':
         if mode == 'navigation':
             settings['map'] = validate_map(settings['map'])

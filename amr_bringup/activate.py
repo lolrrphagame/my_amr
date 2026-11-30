@@ -30,7 +30,6 @@ from .processes import Lines, Worker
 from .settings import active_laptop, file_path, ros_environment
 
 READY_TIMEOUT = 30.
-PREFLIGHT_SECONDS = 120.
 AMCL_UPDATE_TIMEOUT = 5.
 
 
@@ -67,13 +66,13 @@ class Activation:
         self.ssh = ssh
         self.channel = Lines(ssh.stdout.fileno(), ssh.stdin.write)
         self.session = None
-        self.worker = self.preflight = None
+        self.worker = None
         self.next_ping = 0.
         self.next_laptop_check = 0.
         self.tolerance = None
         self.last_status = None
         self.stationary_passed = False
-        self.navigation = None
+        self.navigation_authorized = False
         self.pi_closed = False
         self.failure = None
 
@@ -123,11 +122,11 @@ class Activation:
     def check_public(self):
         due = time.monotonic() + READY_TIMEOUT
         next_report = time.monotonic() + 5.
-        while time.monotonic() < due:
+        while time.monotonic() < due or (self.nav2 and self.session is None):
             self.tick()
             remaining = self.health.failures()
             if not remaining:
-                if self.health.unresolved_goals or self.health.other_goal:
+                if self.health.unresolved_goals:
                     raise RuntimeError('Cancel unresolved Nav2 goals in RViz before activation')
                 self.tolerance = self.health.tolerance
                 return
@@ -156,11 +155,9 @@ class Activation:
         kind = 'source' if self.nav2 else 'teleop'
         log = self.logs / f'{self.id}-{name}-{kind}.log'
         self.worker = Worker(kind, kind, self.control_dir, log,
-                             arguments=args, session=self.session, reports=self.nav2)
+                             arguments=args, session=self.session)
         self.channel.send(command='enable', session=self.session)
         self.wait_event('owned', READY_TIMEOUT + 5.)
-        if self.nav2:
-            self.feedback_preflight(name)
 
     def refine_amcl(self):
         from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -218,26 +215,25 @@ class Activation:
                      'VERIFY_ALIGNMENT')
         self.check_public()
 
-    def feedback_preflight(self, stage):
-        preflight = file_path(self.control_dir / 'tools/amr_feedback_preflight.py')
-        samples = self.logs / f'{self.id}-{stage}-feedback-preflight.jsonl'
-        summary = self.logs / f'{self.id}-{stage}-feedback-preflight.log'
-        print(f'Feedback preflight runs for {PREFLIGHT_SECONDS:.0f} s. Keep motor power isolated. '
-              f'See {summary}', flush=True)
-        with samples.open('x') as out, summary.open('x') as err:
-            self.preflight = subprocess.Popen(
-                [sys.executable, '-Bu', str(preflight), '--seconds', str(PREFLIGHT_SECONDS),
-                 '--amcl-tolerance', str(self.tolerance)],
-                stdout=out, stderr=err, start_new_session=True)
-            while self.preflight.poll() is None:
-                self.tick()
-        if self.preflight.returncode:
-            raise RuntimeError(f'Feedback preflight failed or held ({self.preflight.returncode}). '
-                               f'See {summary}')
-        self.preflight = None
-        if self.health.unresolved_goals:
-            raise RuntimeError('Cancel unresolved Nav2 goals in RViz before activation')
-        print(f'Feedback preflight passed. See {summary}', flush=True)
+    def verify_feedback(self):
+        # Observe distinct measurement stamps after ownership and discard the
+        # sample window on stale feedback, graph changes, or a queued goal.
+        samples = {key: set() for key in self.health.health.stamps}
+        due = time.monotonic() + READY_TIMEOUT
+        while time.monotonic() < due:
+            self.tick()
+            if self.health.unresolved_goals:
+                raise RuntimeError('Cancel active Nav2 goals before activation')
+            if self.health.failures():
+                for values in samples.values():
+                    values.clear()
+                continue
+            for key, stamp in self.health.health.stamps.items():
+                samples[key].add(stamp)
+            if all(len(values) >= 3 for values in samples.values()):
+                print('Live feedback and stationary ownership verified.', flush=True)
+                return
+        raise RuntimeError('Could not verify consecutive scan, odometry and localization samples')
 
     def stop_worker(self):
         if self.worker:
@@ -254,21 +250,17 @@ class Activation:
             raise RuntimeError('This Pi is in passive mode. See the teleop transport note.')
         if any(hello.get(key) != value for key, value in expected.items()):
             raise RuntimeError('Laptop and Pi launch modes, domains or peer addresses differ')
-        if self.nav2:
-            session_seconds, goal_seconds = (hello.get('navigation_session_seconds'),
-                                             hello.get('goal_seconds'))
-            if (type(session_seconds) not in (float, int) or type(goal_seconds) not in (float, int)
-                    or not 1 <= goal_seconds <= min(session_seconds, 120)
-                    or not session_seconds <= 300):
-                raise RuntimeError('Pi must support bounded multi-goal navigation. '
-                                   'Verify deployment')
+        if self.nav2 and hello.get('native_navigation') is not True:
+            raise RuntimeError('Pi requires the Phase 6F.4 navigation deployment')
         self.check_public()
         self.confirm('Isolate motor power. Verify the clear area, physical cutoff, single source, '
                      'trusted LAN and synchronized clocks.', 'VERIFY_STATIONARY')
         self.channel.send(command='stationary', session=None)
         staged = self.wait_event('staged', READY_TIMEOUT + 5.)
         self.finish_stage('stationary', staged, refine_amcl=refine_amcl)
-        if not self.stationary_passed:
+        if self.nav2:
+            self.verify_feedback()
+        elif not self.stationary_passed:
             self.wait_event('stationary_passed', 135.)
         if stationary_only:
             print('Stationary verification passed. Requesting verified STOP.', flush=True)
@@ -278,19 +270,25 @@ class Activation:
             print('Final STOP and stationary feedback verified on the Pi.', flush=True)
             return
         if self.nav2:
-            print(f'Stationary verification passed. Authorization lasts {session_seconds:g} s '
-                  f'including idle. Each Goal has up to {goal_seconds:g} s.', flush=True)
-            self.confirm('Verify the path is clear and the cutoff is within reach.',
+            print('Stationary verification passed.', flush=True)
+            self.confirm('Verify scan alignment, clearance and the physical cutoff.',
                          'ACTIVATE_MOTION')
-            self.check_public()
+            self.verify_feedback()
             self.channel.send(command='authorize', session=self.session)
+            self.navigation_authorized = True
             self.wait_event('authorized', 5.)
-            from .navigation import Navigation
-
-            self.navigation = Navigation(self.health, self.channel, self.worker)
             print('Motion authorized with verified stationary STOP. '
-                  'Waiting for a new Nav2 Goal in RViz.', flush=True)
-            self.navigation.run(self.tick)
+                  'Use Nav2 Goal or Waypoint Mode.',
+                  flush=True)
+            next_check = 0.
+            while True:
+                self.tick()
+                now = time.monotonic()
+                if now >= next_check:
+                    next_check = now + .1
+                    failures = self.health.failures()
+                    if failures:
+                        raise RuntimeError('Navigation feedback interlock: ' + ', '.join(failures))
         print('Stationary verification passed. Staging a new disarmed session.', flush=True)
         if self.health.unresolved_goals:
             raise RuntimeError('Cancel unresolved Nav2 goals in RViz before activating motion')
@@ -309,8 +307,8 @@ class Activation:
             self.tick()
 
     def close(self, cancelled):
-        if self.navigation is not None:
-            self.navigation.inhibit()
+        if self.navigation_authorized:
+            self.health.cancel_goals()
         if self.nav2 and self.session is not None and not self.pi_closed:
             try:
                 self.channel.send(command='close', reason=self.failure)
@@ -334,15 +332,10 @@ class Activation:
         if self.ssh.stdin:
             self.ssh.stdin.close()
         self.stop_worker()
-        if self.navigation is not None:
-            self.navigation.close()
-        if self.preflight and self.preflight.poll() is None:
-            self.preflight.send_signal(signal.SIGINT)
-            try:
-                self.preflight.wait(2.)
-            except subprocess.TimeoutExpired:
-                self.preflight.kill()
-                self.preflight.wait()
+        if self.navigation_authorized:
+            due = time.monotonic() + 2.
+            while self.health.unresolved_goals and time.monotonic() < due:
+                self.health.loop()
         try:
             self.ssh.wait(3.)
         except subprocess.TimeoutExpired:
@@ -369,7 +362,6 @@ def main():
             raise ValueError('--refine-amcl requires navigation mode')
         if settings['mode'] == 'navigation':
             file_path(Path(settings['control_dir']) / 'build/nav2_take.so')
-            file_path(Path(settings['control_dir']) / 'tools/amr_feedback_preflight.py')
         os.environ.pop('AMR_NAV2_PUBLIC_DOMAIN', None)
         os.environ.update(ros_environment(settings))
         log_dir = Path(settings['log_dir'])

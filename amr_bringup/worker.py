@@ -22,7 +22,7 @@ import sys
 import time
 
 from .processes import AUTHORIZE_MOTION, bind_parent_lifetime
-from .settings import NAV2_ACTION
+from .settings import NAV2_ACTION, NAV2_MULTI_ACTION
 
 
 def main():
@@ -92,14 +92,6 @@ def main():
         if message is not None:
             bridge.manage(**message)
 
-    goal = None
-
-    def managed_goal():
-        nonlocal goal
-        while (message := receive()) is not None:
-            goal = message['goal']
-        return goal
-
     startup('Python worker entered; importing control modules')
     session = os.environ.pop('AMR_BRINGUP_SESSION', '')
     sys.path.insert(0, str(args.control_dir))
@@ -124,8 +116,8 @@ def main():
                        motion_gate=None if args.stationary else motion_gate)
     if args.kind == 'source':
         from tools.amr_nav2_source import run
-        return run(session, args.peer, args.library, args.tolerance, managed_goal=managed_goal,
-                   action=NAV2_ACTION)
+        return run(session, args.peer, args.library, args.tolerance,
+                   actions=(NAV2_ACTION, NAV2_MULTI_ACTION))
     from tools.amr_mapping_teleop import main as teleop
     sys.argv = [str(args.control_dir / 'tools/amr_mapping_teleop.py'), '--session', session]
     if args.stationary:

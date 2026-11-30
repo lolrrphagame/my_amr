@@ -60,9 +60,6 @@ class Authority:
         self.ready = self.passed = False
         self.release_requested = self.authorized = False
         self.bridge_release_requested = False
-        self.authorization_deadline = None
-        self.goal = 0
-        self.goal_state = self.goal_deadline = None
         self.stage = None
         self.sequence = 0
         self.next_report = 0.
@@ -77,9 +74,6 @@ class Authority:
         self.ready = self.passed = False
         self.release_requested = self.authorized = False
         self.bridge_release_requested = False
-        self.authorization_deadline = None
-        self.goal = 0
-        self.goal_state = self.goal_deadline = None
         self.started = time.monotonic()
         self.next_report = 0.
         arguments = ['--port', str(self.args.port)]
@@ -194,10 +188,11 @@ class Authority:
                 self.event(channel, 'owned', stage=self.stage)
             if not self.ready and now - self.enabled_at >= STARTUP_SECONDS:
                 self.adapter.fail('could not verify STOP, publisher ownership or clock proof')
-            bridge_granted = (not self.nav2 or self.bridge_status.get('session_state') == 'TIMED')
+            bridge_granted = (not self.nav2
+                              or self.bridge_status.get('navigation_authorized') is True)
             if (self.nav2 and self.release_requested and not self.bridge_release_requested
                     and self.adapter_status.get('motion_enabled') is True):
-                self.bridge.send(command='authorize', deadline=self.authorization_deadline)
+                self.bridge.send(command='authorize')
                 self.bridge_release_requested = True
             if (not self.authorized and bridge_granted
                     and self.adapter_status.get('motion_enabled') is True):
@@ -206,7 +201,8 @@ class Authority:
             if self.ready and self.stage == 'stationary' and not self.release_requested:
                 if not stopped or not verified:
                     raise RuntimeError('Stationary check lost verified STOP, ownership or clock')
-                if not self.passed and now - self.stationary_since >= STATIONARY_SECONDS:
+                if (not self.nav2 and not self.passed
+                        and now - self.stationary_since >= STATIONARY_SECONDS):
                     self.passed = True
                     self.event(channel, 'stationary_passed')
                     print(f'PASS {STATIONARY_SECONDS:g}-second stationary STOP and clock check.',
@@ -216,18 +212,6 @@ class Authority:
         if self.authorized and self.nav2:
             if not (local and remote):
                 raise RuntimeError('Navigation clock proof lost')
-            if now >= self.authorization_deadline:
-                raise RuntimeError('Navigation authorization expired')
-            if self.bridge_status.get('managed_goal') == self.goal:
-                if self.goal_state == 'opening' and self.bridge_status.get('goal_open') is True:
-                    self.goal_state = 'active'
-                    self.event(channel, 'goal_opened', goal=self.goal)
-                elif (self.goal_state == 'stopping' and stopped and owned and remote
-                      and self.bridge_status.get('goal_open') is False
-                      and self.adapter_status.get('verified_stopped_goal') == self.goal):
-                    self.goal_state = self.goal_deadline = None
-                    self.event(channel, 'goal_stopped', goal=self.goal)
-                    print(f'Goal {self.goal}: verified STOP and stationary feedback.', flush=True)
         if now >= self.next_report:
             self.next_report = now + 5.
             summary = self.summary(now, stopped, owned, local, remote)
@@ -236,7 +220,8 @@ class Authority:
 
     def summary(self, now, stopped, owned, local, remote):
         elapsed = ''
-        if self.stage == 'stationary' and self.stationary_since is not None and not self.passed:
+        if (not self.nav2 and self.stage == 'stationary'
+                and self.stationary_since is not None and not self.passed):
             duration = now - self.stationary_since
             elapsed = f', stationary {duration:.0f}/{STATIONARY_SECONDS:.0f} s'
         state = self.bridge_status.get('state', 'pending')
@@ -248,13 +233,6 @@ class Authority:
         authorization = 'DISABLED'
         if self.authorized:
             authorization = state if owned and (remote or not self.nav2) else 'INHIBITED'
-            if self.nav2:
-                remaining = max(0., self.authorization_deadline - now)
-                phase = (f'goal {self.goal} {self.goal_state}' if self.goal_state
-                         else 'waiting for Goal')
-                if self.goal_deadline is not None:
-                    phase += f' ({max(0., self.goal_deadline - now):.0f} s remaining)'
-                elapsed = f', {phase}, authorization remaining {remaining:.0f} s'
         return (
             f'{self.stage}: UART/ESP32={uart}, Bridge={state}, Adapter={adapter}, '
             f'clock local={"verified" if local else "pending"}, '
@@ -276,27 +254,11 @@ class Authority:
         elif command == 'enable':
             self.enable(message.get('session'))
         elif (command == 'authorize' and self.ready
-              and (self.passed if self.nav2 else self.stage == 'motion')
+              and (self.stage == 'stationary' if self.nav2 else self.stage == 'motion')
               and not self.release_requested and message.get('session') == self.session):
             self.require_stationary_authority()
-            if self.nav2:
-                self.authorization_deadline = (
-                    time.monotonic() + self.args.navigation_session_seconds)
             self.adapter.authorize()
             self.release_requested = True
-        elif (self.nav2 and self.authorized and command == 'open_goal'
-              and self.goal_state is None and message.get('goal') == self.goal + 1):
-            self.require_stationary_authority()
-            self.goal_deadline = min(time.monotonic() + self.args.seconds,
-                                     self.authorization_deadline)
-            self.goal += 1
-            self.goal_state = 'opening'
-            self.bridge.send(command='open_goal', goal=self.goal,
-                             deadline=self.goal_deadline)
-        elif (self.nav2 and self.authorized and command == 'stop_goal'
-              and self.goal_state == 'active' and message.get('goal') == self.goal):
-            self.goal_state = 'stopping'
-            self.bridge.send(command='stop_goal', goal=self.goal)
         else:
             raise ValueError('Unexpected or out-of-sequence activation request')
 
@@ -347,8 +309,7 @@ def serve(args):
                     channel.send(event='hello', mode=args.mode, public_domain=public,
                                  authority_domain=domain,
                                  laptop=args.laptop, legacy=args.legacy_teleop,
-                                 navigation_session_seconds=args.navigation_session_seconds,
-                                 goal_seconds=args.seconds)
+                                 native_navigation=authority.nav2)
                     lease_at = time.monotonic()
                 if channel is not None:
                     try:
@@ -438,7 +399,6 @@ def main():
     run.add_argument('--log-dir', type=Path, required=True)
     run.add_argument('--laptop', required=True)
     run.add_argument('--seconds', type=float, required=True)
-    run.add_argument('--navigation-session-seconds', type=float, required=True)
     run.add_argument('--legacy-teleop', action='store_true')
     args = parser.parse_args()
     if args.command == 'connect':

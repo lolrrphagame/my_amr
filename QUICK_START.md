@@ -1,10 +1,11 @@
-# AMR Phase 6F.3 quick start
+# AMR Phase 6F.4 quick start
 
-Start with drive-motor power isolated and the previous AMR terminals closed. Keep the physical cutoff accessible throughout. For the existing Pi overlay and control checkout, use the [Phase 6F.3 deployment and rollback instructions](docs/PHASE_6F3.md).
+Start with the previous terminals closed and drive-motor power isolated.
+Keep the physical E-stop within reach. Both machines use ROS 2 Humble.
 
-## Terminal 1 on the Raspberry Pi
+## Terminal 1 · Raspberry Pi 4
 
-From a laptop terminal, connect with `ssh ubuntu@192.168.50.11` first.
+From the laptop, connect to the Pi with `ssh ubuntu@192.168.50.11`.
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -12,38 +13,28 @@ source ~/robot_ws/install-phase6f1/setup.bash
 ros2 launch my_amr robot_bringup.launch.py
 ```
 
-Look for `UART/ESP32=linked`, `Bridge=READ_ONLY`, `STOP=verified` and `authorization=DISABLED`. Confirm the LiDAR driver's startup log reports **Sensitivity**.
+Wait for `READ_ONLY`, `STOP=verified` and the LiDAR scan mode.
 
-## Terminal 2 on the laptop
+## Terminal 2 · Laptop
 
-```bash
-source /opt/ros/humble/setup.bash
-source ~/dev_ws/install/setup.bash
-ros2 launch my_amr navigation.launch.py
-```
-
-The default map is `~/dev_ws/maps/amr_home_trial_01.yaml`. Set `map:=/absolute/path/map.yaml` for a different site. In RViz use **2D Pose Estimate** at the robot's actual position and heading. Check that the live scan aligns with the map. Wait for **Public feedback verified**.
-
-## Terminal 3 on the laptop
-
-Open one additional terminal and keep it open for the session.
+Use an Ubuntu desktop terminal for RViz.
 
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/dev_ws/install/setup.bash
-ros2 run my_amr activate
+ros2 run my_amr amr_navigation
 ```
 
-1. With motor power isolated, check the physical cutoff, clear area, trusted LAN and clocks. Type `VERIFY_STATIONARY`. The laptop samples public feedback for 120 s while the Pi simultaneously checks stationary STOP, ownership and both clock proofs for 120 s.
-2. For a motion trial approved by the operator, check the path and cutoff before restoring motor power and typing `ACTIVATE_MOTION` at the prompt. Wait for **Motion authorized with verified stationary STOP**. The default grant lasts **180 s from confirmation** and includes waiting for a Goal. Each Goal has **up to 30 s** within the time remaining on the grant. Terminal 1 shows the current phase and time remaining.
-3. Select **Nav2 Goal** in RViz. Click and drag to set the position and heading. Wait for **SUCCEEDED and verified STOP** in Terminal 3, then select the next Goal. Nav2, AMCL, LiDAR and RViz keep running between Goals.
-4. To end the grant, press Ctrl+C in Terminal 3. Canceling a running Goal in RViz also locks movement. For either case, look for **Final STOP and stationary feedback verified** in Terminal 1. Use the physical cutoff if STOP is unverified.
-5. After a fault or expiry, check the reported reason and verify STOP. When the feedback is healthy and the operator is ready, rerun `ros2 run my_amr activate` in Terminal 3 for a new grant. After closing the activation, stop Terminal 1 for a full robot shutdown, verify final STOP there, then close Terminal 2.
+1. In RViz, set **2D Pose Estimate** and confirm the live scan matches the saved map. Press **Enter** in Terminal 2 and type `VERIFY_STATIONARY` when prompted.
+2. When the stationary checks pass, verify that the path and E-stop are clear. For an approved motion trial, restore drive power and type `ACTIVATE_MOTION`. Wait for **Motion authorized with verified stationary STOP**.
+3. Select **Nav2 Goal** and drag to set the arrival heading. Before a new manual Goal, wait for the current result and `STOP=verified` in Terminal 1. Use **Waypoint Mode** in the Navigation 2 panel for a sequence of poses. Nav2 runs the route and stops the route on a failed waypoint.
+4. After a safety lock, verify STOP and resolve the reported fault. A fresh **Enter** and operator confirmation are required before motion can resume. Press Ctrl+C in Terminal 2 to end operation, then Ctrl+C in Terminal 1 and verify **Final STOP and stationary feedback verified**.
 
-For a motor-isolated check, use `ros2 run my_amr activate --stationary-only`. It runs the same parallel checks and returns to passive operation after verified STOP. Keep drive-motor power isolated throughout. Add `--refine-amcl` to request one no-motion AMCL update, inspect scan alignment in RViz and type `VERIFY_ALIGNMENT` before the preflight starts.
+The default map is `~/dev_ws/maps/amr_home_trial_01.yaml`. Pass
+`map:=/absolute/path/map.yaml` after `amr_navigation` for a different map.
+For a motor-isolated check, use `ros2 run my_amr amr_navigation --stationary-only`
+and keep drive power isolated for the entire check.
 
-The [troubleshooting guide](docs/TROUBLESHOOTING.md) explains the component logs, fault recovery and the remaining teleop transport issue.
-
-## Mapping or teleop
-
-Start Terminal 1 with `mode:=mapping` or `mode:=teleop`. In Terminal 2 replace `navigation.launch.py` with `mapping.launch.py` or `teleop.launch.py`. These are passive by default. Mapping launches SLAM Toolbox and a map view. Teleop launches wheel odometry, the model and readiness checks. See [legacy hold-to-drive testing](docs/TROUBLESHOOTING.md#legacy-teleop-transport) for the motor-isolated workflow.
+Mapping and legacy teleop still use their respective launch files. See the
+[troubleshooting guide](docs/TROUBLESHOOTING.md) for the legacy transport and
+[Phase 6F.4](docs/PHASE_6F4.md) for deployment, rollback and collision evidence.

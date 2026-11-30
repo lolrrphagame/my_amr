@@ -11,8 +11,6 @@ lidar_port: /dev/ttyUSB0
 lidar_baud: 115200
 # Default to the driver's Sensitivity selection on the working Pi.
 lidar_scan_mode: ''
-# Per Goal in navigation. Legacy teleop uses this as its first-ARM budget.
+# Legacy teleop commissioning budget.
 session_seconds: 30
-# From operator authorization, including time spent waiting for a Goal.
-navigation_session_seconds: 180
 map: ~/dev_ws/maps/amr_home_trial_01.yaml

@@ -214,12 +214,6 @@ def run(args):
             "from pathlib import Path\nimport sys\n"
             "from amr_bringup import settings\n"
             f"settings.runtime_dir = lambda: Path({str(runtime)!r})\n")
-        if args.short_preflight:
-            test_setup += (
-                "if Path(sys.argv[0]).name == 'amr_bringup_pi':\n"
-                "    from amr_bringup import pi\n    pi.STATIONARY_SECONDS = 6.\n"
-                "elif Path(sys.argv[0]).name == 'activate':\n"
-                "    from amr_bringup import activate\n    activate.PREFLIGHT_SECONDS = 6.\n")
         (directory / 'sitecustomize.py').write_text(test_setup)
         env['PYTHONPATH'] = str(directory) + ':' + env.get('PYTHONPATH', '')
         mock_prefix = directory / 'mock'
@@ -250,7 +244,6 @@ def run(args):
             private_domain=args.domain + 1,
             pi_setup=str(args.setup), control_dir=str(args.checkout), serial_port=uart.path,
             lidar_port=lidar_path, map=str(map_path),
-            navigation_session_seconds=30 if args.scenario == 'expiry' else 180,
         )))
         common = [f'config:={config}']
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
@@ -339,10 +332,10 @@ def run(args):
         expect('Motion authorized with verified stationary STOP.', 40.)
 
         assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
-        if args.scenario not in ('expiry', 'idle-lidar-loss'):
+        if args.scenario != 'idle-lidar-loss':
             import rclpy
             from action_msgs.msg import GoalStatus
-            from nav2_msgs.action import NavigateToPose
+            from nav2_msgs.action import FollowWaypoints, NavigateToPose
             from rclpy.action import ActionClient
 
             os.environ.update(ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
@@ -372,8 +365,8 @@ def run(args):
             assert outcome.status == status, f'Goal completed with status {outcome.status}'
 
         def verified_stop():
-            assert not uart.firmware.armed and not uart.firmware.running
-            assert uart.firmware.speed == (0, 0)
+            wait_for(lambda: not uart.firmware.armed and not uart.firmware.running
+                     and uart.firmware.speed == (0, 0), 3., 'Expected UART STOP')
 
         def assert_ready():
             assert robot.poll() is None and laptop.poll() is None
@@ -391,18 +384,17 @@ def run(args):
                      str(args.x), str(args.y), 'mousedown', '1', 'sleep', '.1',
                      'mousemove_relative', '--', '30', '0', 'mouseup', '1'],
                     env=env, check=True)
-                expect('SUCCEEDED and verified STOP.', 35.)
+                wait_for(lambda: log_has(laptop_log, 'Goal succeeded'), 35., 'RViz Goal failed')
             else:
                 result(send_goal(.28), GoalStatus.STATUS_SUCCEEDED)
                 assert uart.commands['ARM_CONT'] > 0 and uart.commands['V'] > 0
             verified_stop()
-            arms, velocity = uart.commands['ARM_CONT'], uart.commands['V']
-            time.sleep(60.)
-            assert_ready()
+            print('PASS Goal A SUCCEEDED and verified STOP', flush=True)
+            # The wall in the synthetic map is lethal. The abort must leave the grant healthy.
+            result(send_goal(1.975, 0.), GoalStatus.STATUS_ABORTED)
+            verified_stop()
             assert operator.poll() is None
-            assert (uart.commands['ARM_CONT'], uart.commands['V']) == (arms, velocity)
-            print('PASS Goal A SUCCEEDED and verified STOP; 60 seconds without ARM or V',
-                  flush=True)
+            velocity = uart.commands['V']
             result(send_goal(.54), GoalStatus.STATUS_SUCCEEDED)
             verified_stop()
             assert uart.commands['V'] > velocity
@@ -413,17 +405,27 @@ def run(args):
             verified_stop()
             assert any(left * right < 0 for left, right in uart.velocities[velocity:])
             print('PASS Goal C turned, SUCCEEDED and verified STOP', flush=True)
+            waypoints = ActionClient(goal_node, FollowWaypoints, '/follow_waypoints')
+            assert waypoints.wait_for_server(5.)
+            route = FollowWaypoints.Goal()
+            for yaw in (math.pi / 3, math.pi / 2):
+                pose = NavigateToPose.Goal().pose
+                pose.header.frame_id = 'map'
+                pose.pose.position.x = .43
+                pose.pose.orientation.z = math.sin(yaw / 2)
+                pose.pose.orientation.w = math.cos(yaw / 2)
+                route.poses.append(pose)
+            outcome = response(response(waypoints.send_goal_async(route), 3.).get_result_async(),
+                               20.)
+            assert outcome.status == GoalStatus.STATUS_SUCCEEDED
+            assert not outcome.result.missed_waypoints
+            verified_stop()
+            print('PASS standard FollowWaypoints', flush=True)
+
             os.killpg(operator.pid, signal.SIGINT)
             assert operator.wait(10.) == 0
             expect('Final STOP and stationary feedback verified on the Pi.', 2.)
             assert_ready()
-        elif args.scenario == 'expiry':
-            assert operator.wait(40.) == 1
-            verified_stop()
-            assert_ready()
-            assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
-            assert log_has(robot_log, 'navigation authorization expired')
-            print('PASS authorization expired while waiting, with verified STOP', flush=True)
         elif args.scenario == 'idle-lidar-loss':
             scan_pause = Path(env['AMR_MOCK_PAUSE_SCAN'])
             scan_pause.touch()
@@ -443,13 +445,12 @@ def run(args):
             assert goal.accepted
             pending = goal.get_result_async()
             wait_for(lambda: uart.commands['V'] > 0, 15., 'Goal did not reach mock UART')
-            assert not send_goal(-.45).accepted
             assert uart.firmware.running
             if args.scenario == 'lidar-loss':
                 Path(env['AMR_MOCK_PAUSE_SCAN']).touch()
             else:
-                operator_log = directory / 'operator.log'
-                activation_pid = re.search(r'activation-(\d+)-', operator_log.read_text()).group(1)
+                children = Path(f'/proc/{operator.pid}/task/{operator.pid}/children')
+                activation_pid, = children.read_text().split()
                 children = Path(f'/proc/{activation_pid}/task/{activation_pid}/children')
                 source_pid, = [int(pid) for pid in children.read_text().split()
                                if b'amr_bringup.worker\x00source\x00'
@@ -465,7 +466,8 @@ def run(args):
                     os.kill(source_pid, signal.SIGCONT)
                 except ProcessLookupError:
                     pass
-            assert response(pending, 8.).status == GoalStatus.STATUS_ABORTED
+            assert response(pending, 8.).status in (GoalStatus.STATUS_CANCELED,
+                                                    GoalStatus.STATUS_ABORTED)
             assert log_has(laptop_log, 'Goal canceled')
             assert operator.wait(10.) == 1
             assert_ready()
@@ -473,7 +475,7 @@ def run(args):
             time.sleep(2.)
             assert (uart.commands['ARM_CONT'], uart.commands['V']) == (arms, velocity)
             verified_stop()
-            print(f'PASS {args.scenario}: concurrent Goal rejected; Goal aborted, verified STOP '
+            print(f'PASS {args.scenario}: Goal canceled or aborted, verified STOP '
                   'and no rearm after restoration', flush=True)
 
         stop(robot)
@@ -511,10 +513,8 @@ if __name__ == '__main__':
         parser.add_argument('--startup-only', action='store_true')
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
-                            choices=('multi', 'source-loss', 'lidar-loss', 'idle-lidar-loss',
-                                     'expiry'),
+                            choices=('multi', 'source-loss', 'lidar-loss', 'idle-lidar-loss'),
                             default='multi')
-        parser.add_argument('--short-preflight', action='store_true')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),
                             metavar='PUBLIC_DOMAIN')
         parser.add_argument('--x', type=int, default=1128)

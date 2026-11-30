@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Copyright 2026 TanLoc
+# SPDX-License-Identifier: Apache-2.0
+set -u
+
+activation_args=()
+if [[ ${1:-} == --stationary-only ]]; then
+    activation_args+=(--stationary-only)
+    shift
+fi
+
+setsid env --default-signal=INT,QUIT ros2 launch my_amr navigation.launch.py "$@" &
+navigation_pid=$!
+cleanup() {
+    if kill -0 "$navigation_pid" 2>/dev/null; then
+        kill -INT -- "-$navigation_pid"
+        wait "$navigation_pid" || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+printf '\nSet 2D Pose Estimate and check scan alignment in RViz.\n'
+while kill -0 "$navigation_pid" 2>/dev/null; do
+    if ! read -r -p 'Enter to verify readiness, q to quit: ' answer; then
+        break
+    fi
+    [[ -z "$answer" ]] || break
+    ros2 run my_amr activate "${activation_args[@]}"
+done

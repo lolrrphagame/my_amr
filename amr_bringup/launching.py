@@ -79,7 +79,6 @@ def pi_actions(settings, mode, legacy, logs):
         '--mode', mode, '--parent', str(os.getpid()), '--port', str(settings['serial_port']),
         '--control-dir', str(settings['control_dir']), '--laptop', settings['laptop'],
         '--log-dir', str(logs), '--seconds', str(settings['session_seconds']),
-        '--navigation-session-seconds', str(settings['navigation_session_seconds']),
     ]
     if legacy:
         authority_args.append('--legacy-teleop')
@@ -109,7 +108,8 @@ def laptop_actions(settings, mode, rviz_file):
                     params_file=str(settings['amcl_params']), use_sim_time='False',
                     autostart='True', use_composition='False', use_respawn='False'),
             include(SHARE / 'launch/navigation_servers.launch.py',
-                    params_file=str(settings['nav2_params']), nav_bt=str(settings['nav_bt'])),
+                    params_file=str(settings['nav2_params']), nav_bt=str(settings['nav_bt']),
+                    nav_through_bt=str(SHARE / 'config/navigate_through_amr_safe.xml')),
         ])
     elif mode == 'mapping':
         actions.append(include(
