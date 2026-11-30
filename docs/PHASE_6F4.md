@@ -122,3 +122,56 @@ stationary, with no drive-power trial.
 Physical logs and probe output are in
 `~/amr_debug/phase6f4/stationary.VD34j0/`. Pi logs are in
 `~/.ros/amr-bringup/pi/20261130-155218-4350/`.
+
+## AMCL convergence
+
+The standard Humble localization launch loads the saved SLAM map and
+uses AMCL to estimate the correction between `map` and `odom`.
+**2D Pose Estimate** supplies an approximate position, heading and
+covariance. The RViz prior uses diagonal X/Y/yaw variances of
+`0.25 m²`, `0.25 m²` and `0.06854 rad²`, corresponding to standard
+deviations of 0.50 m and 15°. RViz shows `/particle_cloud`,
+`/amcl_pose` with covariance, and the live scan over the map.
+
+AMCL uses the differential model, likelihood field, 60 beams and
+500–2,000 particles. After the first update, Humble normally updates when
+either odom coordinate changes by more than `update_min_d = 0.05 m`,
+or yaw changes by more than `update_min_a = 0.10 rad` (5.7°), since
+the last update. Fresh `map → odom` messages can republish the same
+estimate while stationary. For a fresh scan update at a standstill, use
+the native service with drive power isolated and recheck the overlay.
+
+```bash
+ROS_DOMAIN_ID=42 ros2 service call /request_nomotion_update std_srvs/srv/Empty '{}'
+```
+
+[Humble AMCL update and TF implementation](https://raw.githubusercontent.com/ros-navigation/navigation2/humble/nav2_amcl/src/amcl_node.cpp)
+
+### Measurements on 30 November 2026
+
+- **Robot in read-only mode.** The operator gave one rough estimate.
+  Over the first three seconds, AMCL published one pose and particle
+  cloud. After eight native no-motion requests it had published nine.
+  `map → odom` shifted approximately 12 cm relative to the initial
+  estimate, while `odom → base_link` remained zero in the recorded
+  samples. The AMCL covariance diagonals decreased from
+  `[0.17240, 0.21589, 0.06330]` after the first update to
+  `[0.01267, 0.04445, 0.01320]` and the cloud went from 1,957 to 501
+  particles. Scan endpoint distance to the nearest occupied map-cell
+  center was p50/p90 **9.5/19.0 cm** when projected from the initial
+  estimate, **6.4/15.4 cm** after the first AMCL update, and
+  **2.8/10.1 cm** after the forced updates. The heading in this run
+  changed little. These are overlay measurements without surveyed
+  ground truth. Successive scans taken in place are correlated, so a
+  smaller cloud or covariance alone cannot establish accuracy.
+- **Synthetic scans from the saved map.** Three approximate seeds were
+  offset by 25–36 cm and 12–18°. During fixed odometry each produced
+  one pose update. With 0.48 m of simulated motion and a 0.48 rad turn,
+  the native filter reduced pose error to approximately 6–14 cm and
+  4–8° without forced updates. In separate stationary trials, eight
+  native no-motion requests reduced the error to roughly 1–6 cm and
+  2–5°. These are controlled results against synthetic ground truth.
+
+The AMCL parameters used for the checks are in
+`config/amcl_amr.yaml`. The eight service requests were part of the
+measurement procedure. Logs are in `~/amr_debug/amcl-humble/`.
