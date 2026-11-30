@@ -100,8 +100,9 @@ class WorkerTest(unittest.TestCase):
 
 class AuthorityTest(unittest.TestCase):
     def setUp(self):
-        self.authority = Authority(SimpleNamespace(mode='navigation'))
-        self.authority.stage = 'motion'
+        self.authority = Authority(SimpleNamespace(
+            mode='navigation', navigation_session_seconds=180., seconds=30.))
+        self.authority.stage = 'stationary'
         self.authority.session = 'a' * 32
         self.status = dict(session_id='a' * 32, activation='b' * 32, fault=None,
                            ready=True, remote_clock=True, remote_inhibited=False,
@@ -137,30 +138,80 @@ class AuthorityTest(unittest.TestCase):
             self.authority.validate_adapter(dict(self.status, motion_enabled=True))
 
     def test_release_requires_fresh_status_and_stationary_stop(self):
-        self.authority.ready = True
+        self.authority.ready = self.authority.passed = True
         self.authority.bridge.status_fresh.return_value = True
         self.authority.adapter.status_fresh.return_value = False
         with self.assertRaisesRegex(RuntimeError, 'verified ownership, clock and STOP'):
             self.authority.request(dict(command='authorize', session=self.authority.session))
         self.authority.adapter.authorize.assert_not_called()
 
-    def test_stationary_session_cannot_authorize_motion(self):
-        self.authority.stage = 'stationary'
+    def test_legacy_stationary_session_cannot_authorize_motion(self):
+        self.authority.nav2 = False
         self.authority.ready = self.authority.passed = True
         with self.assertRaisesRegex(ValueError, 'out-of-sequence'):
             self.authority.request(dict(command='authorize', session=self.authority.session))
         self.authority.adapter.authorize.assert_not_called()
 
-    def test_matching_motion_session_requests_release_once(self):
+    def test_navigation_release_requires_stationary_pass_and_happens_once(self):
         self.authority.ready = True
         request = dict(command='authorize', session=self.authority.session)
-        with patch.object(self.authority, 'ownership', return_value=(True, True, True)), \
-                patch('amr_bringup.pi.stationary', return_value=True):
+        with self.assertRaisesRegex(ValueError, 'out-of-sequence'):
             self.authority.request(request)
+        self.authority.passed = True
+        with patch.object(self.authority, 'ownership', return_value=(True, True, True)), \
+                patch('amr_bringup.pi.stationary', return_value=True), \
+                patch('amr_bringup.pi.time.monotonic', return_value=10.):
+            self.authority.request(request)
+            self.assertEqual(self.authority.authorization_deadline, 190.)
             self.assertFalse(self.authority.authorized)
             with self.assertRaisesRegex(ValueError, 'out-of-sequence'):
                 self.authority.request(request)
         self.authority.adapter.authorize.assert_called_once_with()
+
+    def test_goal_grant_cannot_overlap_and_cannot_extend_authorization(self):
+        authority = self.authority
+        authority.authorized = True
+        authority.authorization_deadline = 30.
+        with patch.object(authority, 'require_stationary_authority'), \
+                patch('amr_bringup.pi.time.monotonic', return_value=20.):
+            authority.request(dict(command='open_goal', goal=1))
+            authority.bridge.send.assert_called_once_with(
+                command='open_goal', goal=1, deadline=30.)
+            for command, goal in [('open_goal', 2), ('stop_goal', 1)]:
+                with self.assertRaisesRegex(ValueError, 'out-of-sequence'):
+                    authority.request(dict(command=command, goal=goal))
+        authority.goal_state = 'active'
+        authority.request(dict(command='stop_goal', goal=1))
+        self.assertEqual(authority.goal_state, 'stopping')
+        with self.assertRaisesRegex(ValueError, 'out-of-sequence'):
+            authority.request(dict(command='open_goal', goal=2))
+
+    def test_goal_stop_ack_waits_for_adapter_readiness(self):
+        authority = self.authority
+        authority.ready = authority.release_requested = authority.authorized = True
+        authority.bridge_release_requested = True
+        authority.authorization_deadline = 20.
+        authority.adapter_activation = 'b' * 32
+        authority.goal = 1
+        authority.goal_state = 'stopping'
+        authority.next_report = 100.
+        authority.bridge.poll_status.return_value = dict(
+            clock_status='VERIFIED', authority_state='OWNED',
+            adapter_activation=authority.adapter_activation, managed_goal=1, goal_open=False)
+        authority.adapter.poll_status.return_value = dict(self.status, ready=False)
+        channel = Mock()
+        with patch('amr_bringup.pi.stationary', return_value=True), \
+                patch('amr_bringup.pi.time.monotonic', return_value=10.):
+            authority.poll(channel)
+            channel.send.assert_not_called()
+            self.assertEqual(authority.goal_state, 'stopping')
+            authority.adapter.poll_status.return_value.update(ready=True, verified_stopped_goal=0)
+            authority.poll(channel)
+            channel.send.assert_not_called()
+            authority.adapter.poll_status.return_value['verified_stopped_goal'] = 1
+            authority.poll(channel)
+        channel.send.assert_called_once_with(event='goal_stopped', goal=1)
+        self.assertIsNone(authority.goal_state)
 
     def test_stop_interrupts_both_workers_before_waiting_and_requires_verified_stop(self):
         processes = Mock()

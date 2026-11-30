@@ -22,6 +22,7 @@ import sys
 import time
 
 from .processes import AUTHORIZE_MOTION, bind_parent_lifetime
+from .settings import NAV2_ACTION
 
 
 def main():
@@ -35,6 +36,7 @@ def main():
     parser.add_argument('--source', choices=('nav2', 'teleop'))
     parser.add_argument('--seconds', type=float)
     parser.add_argument('--stationary', action='store_true')
+    parser.add_argument('--managed-navigation', action='store_true')
     parser.add_argument('--peer')
     parser.add_argument('--library', type=Path)
     parser.add_argument('--tolerance', type=float)
@@ -79,15 +81,37 @@ def main():
             raise RuntimeError('Unexpected Adapter motion authorization message')
         return True
 
+    def receive():
+        try:
+            return json.loads(channel.recv(256))
+        except BlockingIOError:
+            return None
+
+    def manage_bridge(bridge):
+        message = receive()
+        if message is not None:
+            bridge.manage(**message)
+
+    goal = None
+
+    def managed_goal():
+        nonlocal goal
+        while (message := receive()) is not None:
+            goal = message['goal']
+        return goal
+
     startup('Python worker entered; importing control modules')
     session = os.environ.pop('AMR_BRINGUP_SESSION', '')
     sys.path.insert(0, str(args.control_dir))
     if args.kind == 'bridge':
         from amr_ros2_bridge_v3_2 import Limits
-        from amr_ros2_bridge_v3_3 import run_ros
+        from amr_ros2_bridge_v3_3 import ManagedNavBridge, run_ros
         startup('control imports complete')
+        options = (dict(bridge_class=ManagedNavBridge, management=manage_bridge)
+                   if args.managed_navigation else {})
         return run_ros(args.port, 'ground' if args.source else None, args.source, args.seconds,
-                       Limits(), True, observer=report, stationary_shutdown=True, startup=startup)
+                       Limits(), True, observer=report, stationary_shutdown=True, startup=startup,
+                       **options)
 
     from amr_ground_protocol import token_valid
     if not token_valid(session):
@@ -100,7 +124,8 @@ def main():
                        motion_gate=None if args.stationary else motion_gate)
     if args.kind == 'source':
         from tools.amr_nav2_source import run
-        return run(session, args.peer, args.library, args.tolerance)
+        return run(session, args.peer, args.library, args.tolerance, managed_goal=managed_goal,
+                   action=NAV2_ACTION)
     from tools.amr_mapping_teleop import main as teleop
     sys.argv = [str(args.control_dir / 'tools/amr_mapping_teleop.py'), '--session', session]
     if args.stationary:

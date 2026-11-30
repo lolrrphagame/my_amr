@@ -21,14 +21,14 @@ from pathlib import Path
 import sys
 import time
 
-from .settings import MODES, yaml_mapping
+from .settings import MODES, NAV2_ACTION, NAV2_MULTI_ACTION, yaml_mapping
 
 NAV_NODES = ('map_server', 'amcl', 'controller_server', 'smoother_server', 'planner_server',
              'behavior_server', 'bt_navigator', 'waypoint_follower', 'velocity_smoother')
 
 
 class PublicHealth:
-    def __init__(self, mode, amcl_params, control_dir):
+    def __init__(self, mode, amcl_params, control_dir, *, handle_signals=True):
         sys.path.insert(0, str(control_dir))
         from tools.amr_nav2_source import FeedbackWindow
         from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -40,11 +40,13 @@ class PublicHealth:
         import rclpy
         from rclpy.action import ActionClient
         from rclpy.qos import qos_profile_action_status_default
+        from rclpy.signals import SignalHandlerOptions
         from tf2_ros import Buffer, TransformListener
 
         self.rclpy, self.mode = rclpy, mode
         self.navigation = mode == 'navigation'
-        rclpy.init(args=[])
+        rclpy.init(args=[], signal_handler_options=(
+            SignalHandlerOptions.ALL if handle_signals else SignalHandlerOptions.NO))
         self.node = rclpy.create_node('amr_bringup_readiness_' + str(os.getpid()))
         self.tolerance = None
         initial = 0.
@@ -67,16 +69,29 @@ class PublicHealth:
         self.params = None
         self.action = None
         self.unresolved_goals = False
+        self.goal_ids = set()
+        self.other_goal = False
         if self.navigation:
             self.params = self.node.create_client(GetParameters, '/amcl/get_parameters')
-            self.action = ActionClient(self.node, NavigateToPose, '/navigate_to_pose')
+            self.action = ActionClient(self.node, NavigateToPose, NAV2_ACTION)
+
+            active_statuses = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+                               GoalStatus.STATUS_CANCELING)
 
             def observe_goals(message):
-                self.unresolved_goals = any(state.status in (
-                    GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
-                    GoalStatus.STATUS_CANCELING) for state in message.status_list)
-            self.node.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status',
+                self.goal_ids = {bytes(state.goal_info.goal_id.uuid).hex()
+                                 for state in message.status_list
+                                 if state.status in active_statuses}
+                self.unresolved_goals = bool(self.goal_ids)
+
+            def observe_other(message):
+                self.other_goal = any(state.status in active_statuses
+                                      for state in message.status_list)
+
+            self.node.create_subscription(GoalStatusArray, NAV2_ACTION + '/_action/status',
                                           observe_goals, qos_profile_action_status_default)
+            self.node.create_subscription(GoalStatusArray, NAV2_MULTI_ACTION + '/_action/status',
+                                          observe_other, qos_profile_action_status_default)
 
     def loop(self, timeout=.02):
         self.rclpy.spin_once(self.node, timeout_sec=timeout)

@@ -34,6 +34,9 @@ class ActivationTest(unittest.TestCase):
         worker.assert_not_called()
 
     def test_motion_stage_requires_stationary_pass_and_current_session(self):
+        self.authority = Authority(SimpleNamespace(mode='teleop'))
+        self.authority.stage = 'stationary'
+        self.authority.session = 'a' * 32
         with patch.object(self.authority, 'start') as start:
             with self.assertRaisesRegex(ValueError, 'out-of-sequence'):
                 self.authority.request(dict(command='motion', session=self.authority.session))

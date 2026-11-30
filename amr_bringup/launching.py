@@ -79,6 +79,7 @@ def pi_actions(settings, mode, legacy, logs):
         '--mode', mode, '--parent', str(os.getpid()), '--port', str(settings['serial_port']),
         '--control-dir', str(settings['control_dir']), '--laptop', settings['laptop'],
         '--log-dir', str(logs), '--seconds', str(settings['session_seconds']),
+        '--navigation-session-seconds', str(settings['navigation_session_seconds']),
     ]
     if legacy:
         authority_args.append('--legacy-teleop')

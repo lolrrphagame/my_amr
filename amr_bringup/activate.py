@@ -72,6 +72,10 @@ class Activation:
         self.next_laptop_check = 0.
         self.tolerance = None
         self.last_status = None
+        self.stationary_passed = False
+        self.navigation = None
+        self.pi_closed = False
+        self.failure = None
 
     def tick(self):
         now = time.monotonic()
@@ -85,8 +89,11 @@ class Activation:
             self.channel.send(command='heartbeat')
             self.next_ping = now + .25
         message = self.channel.receive(0.)
-        if message and message.get('event') == 'error':
+        if message and message.get('event') in ('error', 'locked'):
+            self.pi_closed = True
             raise RuntimeError(message['reason'])
+        if message and message.get('event') == 'stationary_passed':
+            self.stationary_passed = True
         if message and message.get('event') == 'status' and message['summary'] != self.last_status:
             self.last_status = message['summary']
             print(self.last_status, flush=True)
@@ -120,7 +127,7 @@ class Activation:
             self.tick()
             remaining = self.health.failures()
             if not remaining:
-                if self.health.unresolved_goals:
+                if self.health.unresolved_goals or self.health.other_goal:
                     raise RuntimeError('Cancel unresolved Nav2 goals in RViz before activation')
                 self.tolerance = self.health.tolerance
                 return
@@ -141,7 +148,6 @@ class Activation:
         if self.nav2:
             if refine_amcl:
                 self.refine_amcl()
-            self.feedback_preflight(name)
             library = file_path(self.control_dir / 'build/nav2_take.so')
             args = ['--peer', self.settings['pi'], '--library', str(library),
                     '--tolerance', str(self.tolerance)]
@@ -150,9 +156,11 @@ class Activation:
         kind = 'source' if self.nav2 else 'teleop'
         log = self.logs / f'{self.id}-{name}-{kind}.log'
         self.worker = Worker(kind, kind, self.control_dir, log,
-                             arguments=args, session=self.session)
+                             arguments=args, session=self.session, reports=self.nav2)
         self.channel.send(command='enable', session=self.session)
         self.wait_event('owned', READY_TIMEOUT + 5.)
+        if self.nav2:
+            self.feedback_preflight(name)
 
     def refine_amcl(self):
         from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -246,19 +254,43 @@ class Activation:
             raise RuntimeError('This Pi is in passive mode. See the teleop transport note.')
         if any(hello.get(key) != value for key, value in expected.items()):
             raise RuntimeError('Laptop and Pi launch modes, domains or peer addresses differ')
+        if self.nav2:
+            session_seconds, goal_seconds = (hello.get('navigation_session_seconds'),
+                                             hello.get('goal_seconds'))
+            if (type(session_seconds) not in (float, int) or type(goal_seconds) not in (float, int)
+                    or not 1 <= goal_seconds <= min(session_seconds, 120)
+                    or not session_seconds <= 300):
+                raise RuntimeError('Pi must support bounded multi-goal navigation. '
+                                   'Verify deployment')
         self.check_public()
         self.confirm('Isolate motor power. Verify the clear area, physical cutoff, single source, '
                      'trusted LAN and synchronized clocks.', 'VERIFY_STATIONARY')
         self.channel.send(command='stationary', session=None)
         staged = self.wait_event('staged', READY_TIMEOUT + 5.)
         self.finish_stage('stationary', staged, refine_amcl=refine_amcl)
-        self.wait_event('stationary_passed', 135.)
+        if not self.stationary_passed:
+            self.wait_event('stationary_passed', 135.)
         if stationary_only:
             print('Stationary verification passed. Requesting verified STOP.', flush=True)
             self.channel.send(command='close')
             self.wait_event('stopped', 10.)
+            self.pi_closed = True
             print('Final STOP and stationary feedback verified on the Pi.', flush=True)
             return
+        if self.nav2:
+            print(f'Stationary verification passed. Authorization lasts {session_seconds:g} s '
+                  f'including idle. Each Goal has up to {goal_seconds:g} s.', flush=True)
+            self.confirm('Verify the path is clear and the cutoff is within reach.',
+                         'ACTIVATE_MOTION')
+            self.check_public()
+            self.channel.send(command='authorize', session=self.session)
+            self.wait_event('authorized', 5.)
+            from .navigation import Navigation
+
+            self.navigation = Navigation(self.health, self.channel, self.worker)
+            print('Motion authorized with verified stationary STOP. '
+                  'Waiting for a new Nav2 Goal in RViz.', flush=True)
+            self.navigation.run(self.tick)
         print('Stationary verification passed. Staging a new disarmed session.', flush=True)
         if self.health.unresolved_goals:
             raise RuntimeError('Cancel unresolved Nav2 goals in RViz before activating motion')
@@ -271,14 +303,30 @@ class Activation:
         self.check_public()
         self.channel.send(command='authorize', session=self.session)
         self.wait_event('authorized', 5.)
-        print('Motion authorized with verified stationary STOP. ' +
-              ('Use Nav2 Goal in RViz for a new goal.' if self.nav2
-               else 'Use the hold-to-drive window for a new direction press.'), flush=True)
+        print('Motion authorized with verified stationary STOP. '
+              'Use the hold-to-drive window for a new direction press.', flush=True)
         while True:
             self.tick()
 
     def close(self, cancelled):
-        if cancelled:
+        if self.navigation is not None:
+            self.navigation.inhibit()
+        if self.nav2 and self.session is not None and not self.pi_closed:
+            try:
+                self.channel.send(command='close', reason=self.failure)
+                due = time.monotonic() + 5.
+                while time.monotonic() < due:
+                    self.health.loop()
+                    message = self.channel.receive(.02)
+                    if message and message.get('event') in ('stopped', 'locked', 'error'):
+                        print(message.get('reason', 'Final STOP and stationary feedback verified '
+                                          'on the Pi.'), flush=True)
+                        break
+                else:
+                    print('Check the Pi terminal for final STOP verification.', flush=True)
+            except (EOFError, OSError, RuntimeError, ValueError):
+                print('Check the Pi terminal for final STOP verification.', flush=True)
+        elif cancelled and not self.nav2:
             try:
                 self.channel.send(command='close')
             except OSError:
@@ -286,6 +334,8 @@ class Activation:
         if self.ssh.stdin:
             self.ssh.stdin.close()
         self.stop_worker()
+        if self.navigation is not None:
+            self.navigation.close()
         if self.preflight and self.preflight.poll() is None:
             self.preflight.send_signal(signal.SIGINT)
             try:
@@ -333,7 +383,8 @@ def main():
         chrony(['bash', '-c'], log_dir / f'{clock_log}-laptop-clock.log')
         chrony(['ssh', *options, user_host], log_dir / f'{clock_log}-pi-clock.log')
         control = Path(settings['control_dir'])
-        health = PublicHealth(settings['mode'], settings['amcl_params'], control)
+        health = PublicHealth(settings['mode'], settings['amcl_params'], control,
+                              handle_signals=False)
         setup = remote_setup(settings['pi_setup'])
         remote = f'source /opt/ros/humble/setup.bash && source {setup}'
         remote += ' && exec ros2 run my_amr amr_bringup_pi connect'
@@ -351,6 +402,8 @@ def main():
         cancelled = True
         print('\nActivation ended. Check Pi bringup for final STOP verification.')
     except (EOFError, OSError, RuntimeError, ValueError) as exc:
+        if activation:
+            activation.failure = str(exc)
         message = f'Activation stopped — {exc}'
         if ssh_log and ssh_log.is_file() and ssh_log.stat().st_size:
             message += f'. See {ssh_log}'
@@ -360,6 +413,7 @@ def main():
         return 1
     finally:
         if activation:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             activation.close(cancelled)
         if health:
             health.close()

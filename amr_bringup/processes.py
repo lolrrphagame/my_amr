@@ -135,6 +135,9 @@ class Worker:
     def authorize(self):
         self.channel.send(AUTHORIZE_MOTION)
 
+    def send(self, **message):
+        self.channel.send(json.dumps(message, allow_nan=False).encode())
+
     def status_fresh(self, runtime_gap):
         return (self.status_ns is not None and
                 time.monotonic_ns() - self.status_ns < runtime_gap * 1e9)

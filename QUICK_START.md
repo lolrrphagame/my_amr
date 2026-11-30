@@ -1,8 +1,10 @@
-# AMR Phase 6F.2 quick start
+# AMR Phase 6F.3 quick start
 
-Use the [incremental deployment instructions](docs/PHASE_6F2.md) on an existing Phase 6F.1 installation. Start with motor power isolated and the previous AMR processes closed. Keep the physical cutoff accessible throughout.
+Start with drive-motor power isolated and the previous AMR terminals closed. Keep the physical cutoff accessible throughout. For the existing Pi overlay and control checkout, use the [Phase 6F.3 deployment and rollback instructions](docs/PHASE_6F3.md).
 
 ## Terminal 1 on the Raspberry Pi
+
+From a laptop terminal, connect with `ssh ubuntu@192.168.50.11` first.
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -32,12 +34,13 @@ source ~/dev_ws/install/setup.bash
 ros2 run my_amr activate
 ```
 
-For a motor-isolated verification, run `ros2 run my_amr activate --stationary-only` in place of the last command. It performs a 120 s feedback preflight and a 120 s stationary ownership check, then stops and reports verified STOP. Keep motor power isolated for the entire run. Optional `--refine-amcl` requests one no-motion AMCL update and asks you to type `VERIFY_ALIGNMENT` after rechecking the pose and scan in RViz. The update alone does not establish localization accuracy.
+1. With motor power isolated, check the physical cutoff, clear area, trusted LAN and clocks. Type `VERIFY_STATIONARY`. The laptop samples public feedback for 120 s while the Pi simultaneously checks stationary STOP, ownership and both clock proofs for 120 s.
+2. For a motion trial approved by the operator, check the path and cutoff before restoring motor power and typing `ACTIVATE_MOTION` at the prompt. Wait for **Motion authorized with verified stationary STOP**. The default grant lasts **180 s from confirmation** and includes waiting for a Goal. Each Goal has **up to 30 s** within the time remaining on the grant. Terminal 1 shows the current phase and time remaining.
+3. Select **Nav2 Goal** in RViz. Click and drag to set the position and heading. Wait for **SUCCEEDED and verified STOP** in Terminal 3, then select the next Goal. Nav2, AMCL, LiDAR and RViz keep running between Goals.
+4. To end the grant, press Ctrl+C in Terminal 3. Canceling a running Goal in RViz also locks movement. For either case, look for **Final STOP and stationary feedback verified** in Terminal 1. Use the physical cutoff if STOP is unverified.
+5. After a fault or expiry, check the reported reason and verify STOP. When the feedback is healthy and the operator is ready, rerun `ros2 run my_amr activate` in Terminal 3 for a new grant. After closing the activation, stop Terminal 1 for a full robot shutdown, verify final STOP there, then close Terminal 2.
 
-1. With motor power isolated, check the physical cutoff, clear area, trusted LAN and clock tracking. Type `VERIFY_STATIONARY` when prompted. The command runs the feedback preflight and stationary ownership check.
-2. In normal activation, the command stages a fresh session and repeats the feedback preflight. Once the Adapter has verified ownership and clocks, verify clearance and the cutoff and type `ACTIVATE_MOTION` when prompted. Wait for **Motion authorized with verified stationary STOP**.
-3. When a motion trial has been separately approved, select **Nav2 Goal** in RViz, then click and drag on the map to set position and heading. Use a single goal. Wait for RViz to report the result and for the Pi to report verified stationary STOP.
-4. To stop the session, cancel any active goal in the Navigation 2 panel and press Ctrl+C in the activation terminal. Check Terminal 1 for **Final STOP and stationary feedback verified**. Use the physical cutoff if STOP is unverified. Keep the laptop launch open to preserve localization if you need a new Pi and activation session.
+For a motor-isolated check, use `ros2 run my_amr activate --stationary-only`. It runs the same parallel checks and returns to passive operation after verified STOP. Keep drive-motor power isolated throughout. Add `--refine-amcl` to request one no-motion AMCL update, inspect scan alignment in RViz and type `VERIFY_ALIGNMENT` before the preflight starts.
 
 The [troubleshooting guide](docs/TROUBLESHOOTING.md) explains the component logs, fault recovery and the remaining teleop transport issue.
 
