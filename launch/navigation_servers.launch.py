@@ -28,8 +28,6 @@ SERVERS = (
     ('nav2_behaviors', 'behavior_server', []),
     ('nav2_bt_navigator', 'bt_navigator', []),
     ('nav2_waypoint_follower', 'waypoint_follower', []),
-    ('nav2_velocity_smoother', 'velocity_smoother',
-     [('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', 'cmd_vel')]),
 )
 
 

@@ -29,6 +29,8 @@ from .processes import Lines, Worker
 from .settings import active_laptop, file_path, ros_environment
 
 READY_TIMEOUT = 30.
+FEEDBACK_RECOVERY_TIMEOUT = 3.
+STABLE_FEEDBACK_SECONDS = .6
 
 
 def remote_setup(path):
@@ -73,6 +75,7 @@ class Activation:
         self.navigation_authorized = False
         self.pi_closed = False
         self.failure = None
+        self.pause_failed = False
 
     def tick(self):
         now = time.monotonic()
@@ -179,6 +182,36 @@ class Activation:
             self.worker.finish()
             self.worker = None
 
+    def recover_navigation(self, failures, *, stopped):
+        print('Navigation paused — ' + ', '.join(failures), flush=True)
+        if not stopped:
+            self.channel.send(command='pause', session=self.session)
+        self.health.cancel_goals()
+        if not stopped:
+            self.wait_event('paused', 2.)
+        self.health.set_navigation_active(False)
+        due = time.monotonic() + FEEDBACK_RECOVERY_TIMEOUT
+        healthy_since = None
+        while time.monotonic() < due:
+            self.tick()
+            if self.health.unresolved_goals:
+                self.health.cancel_goals()
+            if self.health.unresolved_goals or self.health.failures(recovering=True):
+                healthy_since = None
+                continue
+            now = time.monotonic()
+            if healthy_since is None:
+                healthy_since = now
+            elif now - healthy_since >= STABLE_FEEDBACK_SECONDS:
+                self.channel.send(command='resume', session=self.session)
+                self.wait_event('authorized', 2.)
+                self.health.set_navigation_active(True)
+                print('Navigation ready. Previous Goal retired. Select a new Nav2 Goal.',
+                      flush=True)
+                return
+        raise RuntimeError('Navigation feedback interlock: feedback did not recover. '
+                           'Restart both bringups after repair')
+
     def run(self, *, stationary_only=False):
         hello = self.wait_event('hello', 10.)
         domain_key = 'private_domain' if self.nav2 else 'public_domain'
@@ -217,13 +250,19 @@ class Activation:
                   flush=True)
             next_check = 0.
             while True:
-                self.tick()
+                message = self.tick()
+                if message and message.get('event') == 'paused':
+                    self.recover_navigation(['Pi feedback deadline expired'], stopped=True)
                 now = time.monotonic()
                 if now >= next_check:
-                    next_check = now + .1
-                    failures = self.health.failures()
+                    next_check = now + .02
+                    inactive = self.health.inactive_managers()
+                    if inactive:
+                        raise RuntimeError('Nav2 lifecycle inactive or unavailable: '
+                                           + ', '.join(inactive))
+                    failures = self.health.feedback_failures()
                     if failures:
-                        raise RuntimeError('Navigation feedback interlock: ' + ', '.join(failures))
+                        self.recover_navigation(failures, stopped=False)
         print('Stationary verification passed. Staging a new disarmed session.', flush=True)
         if self.health.unresolved_goals:
             raise RuntimeError('Cancel unresolved Nav2 goals in RViz before activating motion')
@@ -264,6 +303,12 @@ class Activation:
                 self.channel.send(command='close')
             except OSError:
                 pass
+        if self.nav2 and self.failure:
+            try:
+                self.health.set_navigation_active(False)
+            except (RuntimeError, OSError) as exc:
+                self.pause_failed = True
+                print(f'Navigation locked at the Pi. Nav2 pause failed: {exc}', flush=True)
         if self.ssh.stdin:
             self.ssh.stdin.close()
         self.stop_worker()
@@ -289,7 +334,7 @@ def main():
         return 1
     activation = health = None
     error_log = ssh_log = None
-    cancelled = False
+    cancelled = failed = False
     try:
         settings = active_laptop()
         if (settings['mode'] == 'navigation') != args.automatic:
@@ -336,11 +381,13 @@ def main():
         if error_log:
             error_log.write_text(message + '\n')
         print(message, file=sys.stderr)
-        return 1
+        failed = True
     finally:
         if activation:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             activation.close(cancelled)
         if health:
             health.close()
-    return 0
+    if args.automatic and (activation is None or activation.pause_failed) and failed:
+        return 2
+    return int(failed)

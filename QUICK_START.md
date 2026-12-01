@@ -1,4 +1,4 @@
-# AMR Phase 6F.5 quick start
+# AMR Phase 6F.6 quick start
 
 Start with the previous launches closed. Keep the physical E-stop accessible.
 Use an Ubuntu desktop terminal for RViz and keep the existing authenticated
@@ -20,7 +20,8 @@ source /opt/ros/humble/setup.bash && source ~/dev_ws/install/setup.bash && ros2 
 
 1. Use **2D Pose Estimate** once to give AMCL an approximate position and heading. Check the scan overlay and particle cloud.
 2. Wait for **Navigation ready**. Select a new **Nav2 Goal** or use **Waypoint Mode**. Before the next manual Goal, wait for the action result and verified STOP on the Pi.
-3. After a safety lock, verify STOP and resolve the reported fault. Restart both bringups and submit a new Goal after readiness. To close the stack, press Ctrl+C in Terminal 2, then Terminal 1, and check for final verified STOP.
+3. If feedback pauses Navigation, wait for **Previous Goal retired** and **Navigation ready**, then send a new Goal. After a safety lock, check the STOP message, repair the reported fault and restart both launches.
+4. To shut down, press Ctrl+C in Terminal 2 and wait for verified STOP. Close Terminal 1 with Ctrl+C and verify the final STOP on the Pi.
 
 For an isolated hardware check, append `stationary_only:=true` to Terminal 2.
 Keep drive power isolated throughout. Use `map:=/absolute/path/map.yaml`
@@ -29,4 +30,4 @@ for a different saved map. The default map is
 
 AMCL can perform a native standstill update if needed. See the
 [AMCL measurements](docs/PHASE_6F4.md#amcl-convergence).
-[Phase 6F.5](docs/PHASE_6F5.md) records the deployment and safety checks.
+[Phase 6F.6](docs/PHASE_6F6.md) records the architecture, verification and rollback.

@@ -52,7 +52,7 @@ def critical_exit(event, context):
     if context.is_shutdown:
         return []
     reason = f'{event.process_name} exited ({event.returncode})'
-    if event.process_name.startswith('navigation_guard-'):
+    if event.process_name.startswith('navigation_guard-') and event.returncode in (0, 1):
         if event.returncode:
             get_logger('amr_bringup').error(reason + '. Check STOP and restart after repair.')
         return []

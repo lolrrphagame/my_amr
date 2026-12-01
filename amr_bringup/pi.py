@@ -60,6 +60,7 @@ class Authority:
         self.ready = self.passed = False
         self.release_requested = self.authorized = False
         self.bridge_release_requested = False
+        self.pause_reported = False
         self.stage = None
         self.sequence = 0
         self.next_report = 0.
@@ -74,6 +75,7 @@ class Authority:
         self.ready = self.passed = False
         self.release_requested = self.authorized = False
         self.bridge_release_requested = False
+        self.pause_reported = False
         self.started = time.monotonic()
         self.next_report = 0.
         arguments = ['--port', str(self.args.port)]
@@ -194,9 +196,17 @@ class Authority:
                     and self.adapter_status.get('motion_enabled') is True):
                 self.bridge.send(command='authorize')
                 self.bridge_release_requested = True
+            if self.nav2 and self.bridge_status.get('navigation_paused') is True:
+                self.authorized = False
+                if stopped and not self.pause_reported:
+                    self.pause_reported = True
+                    self.event(channel, 'paused')
+                    print('Navigation paused. STOP and stationary feedback verified.',
+                          flush=True)
             if (not self.authorized and bridge_granted
                     and self.adapter_status.get('motion_enabled') is True):
                 self.authorized = True
+                self.pause_reported = False
                 self.event(channel, 'authorized')
             if self.ready and self.stage == 'stationary' and not self.release_requested:
                 if not stopped or not verified:
@@ -209,7 +219,7 @@ class Authority:
                           flush=True)
         elif not stopped and now - self.started >= STARTUP_SECONDS:
             raise RuntimeError(f'No verified stationary UART STOP. See {self.bridge.log}')
-        if self.authorized and self.nav2:
+        if self.release_requested and self.nav2:
             if not (local and remote):
                 raise RuntimeError('Navigation clock proof lost')
         if now >= self.next_report:
@@ -252,6 +262,13 @@ class Authority:
         elif (command == 'motion' and not self.nav2 and self.stage == 'stationary' and self.passed
                 and message.get('session') == self.session):
             self.start('motion')
+        elif (self.nav2 and command == 'pause' and self.release_requested
+              and message.get('session') == self.session):
+            self.bridge.send(command='pause')
+        elif (self.nav2 and command == 'resume' and self.pause_reported and not self.authorized
+              and message.get('session') == self.session):
+            self.require_stationary_authority()
+            self.bridge.send(command='authorize')
         elif command == 'enable':
             self.enable(message.get('session'))
         elif (command == 'authorize' and self.ready

@@ -53,6 +53,8 @@ def fake_lidar():
     node = rclpy.create_node('rplidar_node')
     scan = node.create_publisher(LaserScan, '/scan', qos_profile_sensor_data)
     initial = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
+    room_end = float(os.environ["AMR_MOCK_ROOM_END"])
+    obstacle = Path(os.environ["AMR_MOCK_OBSTACLE"])
     odometry = None
     initialized = False
 
@@ -75,12 +77,21 @@ def fake_lidar():
         message.angle_increment = math.pi / 180
         message.time_increment, message.scan_time = .129 / 360, .129
         message.range_min, message.range_max = .15, 8.
+        obstructed = obstacle.exists()
         for i in range(361):
             angle = message.angle_min + i * message.angle_increment + yaw
             dx, dy = math.cos(angle), math.sin(angle)
-            rx = ((1.95 if dx > 0 else -1.95) - x) / dx if abs(dx) > 1e-7 else 8.
+            rx = ((room_end if dx > 0 else -1.95) - x) / dx if abs(dx) > 1e-7 else 8.
             ry = ((1.95 if dy > 0 else -1.95) - y) / dy if abs(dy) > 1e-7 else 8.
-            message.ranges.append(min(rx, ry, 8.))
+            distance = min(rx, ry, 8.)
+            if obstructed:
+                # Ray-circle intersection for an obstacle absent from the saved map.
+                cx, cy = 1.75 - x, .30 - y
+                projection = cx * dx + cy * dy
+                discriminant = .24**2 - (cx*cx + cy*cy - projection**2)
+                if discriminant >= 0 and projection > 0:
+                    distance = min(distance, projection - math.sqrt(discriminant))
+            message.ranges.append(distance)
         scan.publish(message)
         if (not initialized and initial.get_subscription_count()
                 and Path(os.environ['AMR_MOCK_START_POSE']).exists()):
@@ -204,10 +215,13 @@ def run(args):
     lidar_path = os.ttyname(slave)
     os.close(slave)
     robot = laptop = None
-    goal_node = None
+    goal_node = paused_amcl = None
+    width = 240 if args.scenario in ('long', 'replan') else 80
     try:
         env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
-                   AMR_MOCK_START_POSE=str(directory / 'start-pose'))
+                   AMR_MOCK_START_POSE=str(directory / 'start-pose'),
+                   AMR_MOCK_ROOM_END=str(width * .05 - 2.05),
+                   AMR_MOCK_OBSTACLE=str(directory / 'obstacle'))
         # Keep ROS domains and local activation sockets independent of live bringup.
         runtime = directory / 'runtime'
         runtime.mkdir(mode=0o700)
@@ -236,9 +250,9 @@ def run(args):
         local_chrony.chmod(0o755)
         map_path = directory / 'room.yaml'
         map_path.write_text((args.checkout / 'tests/pi_nav2/room.yaml').read_text())
-        image = bytes(0 if x in (0, 79) or y in (0, 79) else 254
-                      for y in range(80) for x in range(80))
-        (directory / 'room.pgm').write_bytes(b'P5\n80 80\n255\n' + image)
+        image = bytes(0 if x in (0, width - 1) or y in (0, 79) else 254
+                      for y in range(80) for x in range(width))
+        (directory / 'room.pgm').write_bytes(f'P5\n{width} 80\n255\n'.encode() + image)
         config = directory / 'bringup.yaml'
         config.write_text(yaml.safe_dump(dict(
             pi='127.0.0.1', laptop='127.0.0.1', public_domain=args.domain,
@@ -324,9 +338,9 @@ def run(args):
             goal.pose.pose.orientation.w = math.cos(yaw / 2)
             return response(client.send_goal_async(goal), 3.)
 
-        def result(goal, status):
+        def result(goal, status, timeout=35.):
             assert goal.accepted
-            outcome = response(goal.get_result_async(), 35.)
+            outcome = response(goal.get_result_async(), timeout)
             assert outcome.status == status, f'Goal completed with status {outcome.status}'
 
         def verified_stop():
@@ -370,6 +384,11 @@ def run(args):
             verified_stop()
             assert any(left * right < 0 for left, right in uart.velocities[velocity:])
             print('PASS Goal C turned, SUCCEEDED and verified STOP', flush=True)
+            for index in range(7):
+                yaw = math.pi / 3 if index % 2 == 0 else math.pi / 2
+                result(send_goal(.43, 0., yaw), GoalStatus.STATUS_SUCCEEDED)
+                verified_stop()
+            print('PASS ten successful native Goals in the same launch', flush=True)
             waypoints = ActionClient(goal_node, FollowWaypoints, '/follow_waypoints')
             assert waypoints.wait_for_server(5.)
             route = FollowWaypoints.Goal()
@@ -389,11 +408,65 @@ def run(args):
 
             stop(laptop)
             assert robot.poll() is None
+        elif args.scenario == 'long':
+            started = time.monotonic()
+            result(send_goal(6.6), GoalStatus.STATUS_SUCCEEDED, 215.)
+            elapsed = time.monotonic() - started
+            assert elapsed > 120.
+            verified_stop()
+            print(f'PASS native Goal ran for {elapsed:.1f} s and verified STOP', flush=True)
+        elif args.scenario == 'replan':
+            from nav_msgs.msg import Path as NavPath
+
+            paths = []
+            goal_node.create_subscription(
+                NavPath, '/plan', lambda msg: paths.append(msg), 10)
+            goal = send_goal(2.8)
+            assert goal.accepted
+            due = time.monotonic() + 12.
+            while (not paths or not uart.commands['V']) and time.monotonic() < due:
+                rclpy.spin_once(goal_node, timeout_sec=.1)
+            assert paths and uart.commands['V']
+            assert max(abs(p.pose.position.y) for p in paths[-1].poses) < .15
+            Path(env['AMR_MOCK_OBSTACLE']).touch()
+            outcome = response(goal.get_result_async(), 110.)
+            detour = min(p.pose.position.y for plan in paths for p in plan.poses)
+            assert detour < -.20, f'No detour in published plans, min y={detour:.2f} m'
+            assert outcome.status == GoalStatus.STATUS_SUCCEEDED, (
+                f'Goal completed with status {outcome.status}, planned detour={detour:.2f} m')
+            verified_stop()
+            print('PASS global plan detoured around a new LiDAR obstacle', flush=True)
+        elif args.scenario == 'localization-recovery':
+            goal = send_goal(1.15)
+            assert goal.accepted
+            pending = goal.get_result_async()
+            wait_for(lambda: uart.commands['V'] > 0, 15., 'Goal did not reach mock UART')
+            paused_amcl = int(re.search(
+                r'\[amcl-\d+\]: process started with pid \[(\d+)\]',
+                laptop_log.read_text()).group(1))
+            os.kill(paused_amcl, signal.SIGSTOP)
+            wait_for(lambda: log_has(robot_log, 'Navigation paused. STOP'), 3.,
+                     'Localization gap did not stop the robot')
+            verified_stop()
+            os.kill(paused_amcl, signal.SIGCONT)
+            paused_amcl = None
+            assert response(pending, 8.).status in (GoalStatus.STATUS_CANCELED,
+                                                    GoalStatus.STATUS_ABORTED)
+            wait_for(lambda: log_has(laptop_log, 'Previous Goal retired'), 8.,
+                     'Navigation did not recover')
+            counts = [uart.commands[key] for key in ('ARM_CONT', 'V')]
+            time.sleep(.5)
+            assert [uart.commands[key] for key in ('ARM_CONT', 'V')] == counts
+            result(send_goal(.42), GoalStatus.STATUS_SUCCEEDED)
+            verified_stop()
+            assert uart.commands['V'] > counts[1]
+            print('PASS temporary AMCL gap, verified STOP and new Goal after recovery',
+                  flush=True)
         elif args.scenario == 'idle-lidar-loss':
             scan_pause = Path(env['AMR_MOCK_PAUSE_SCAN'])
             scan_pause.touch()
             wait_for(lambda: log_has(laptop_log, 'Activation stopped'), 10., 'Guard alive')
-            assert log_has(robot_log, 'Navigation feedback interlock: scan')
+            assert log_has(robot_log, 'feedback did not recover')
             verified_stop()
             scan_pause.unlink()
             time.sleep(1.)
@@ -433,7 +506,9 @@ def run(args):
             assert response(pending, 8.).status in (GoalStatus.STATUS_CANCELED,
                                                     GoalStatus.STATUS_ABORTED)
             assert log_has(laptop_log, 'Goal canceled')
-            wait_for(lambda: log_has(laptop_log, 'Activation stopped'), 10., 'Guard alive')
+            wait_for(lambda: re.search(r'navigation_guard-\d+.*process has died',
+                                       laptop_log.read_text()), 12., 'Guard alive')
+            assert not send_goal(.42).accepted, 'Native Nav2 accepted a Goal during safety lock'
             assert_ready()
             arms, velocity = uart.commands['ARM_CONT'], uart.commands['V']
             time.sleep(2.)
@@ -442,6 +517,7 @@ def run(args):
             print(f'PASS {args.scenario}: Goal canceled or aborted, verified STOP '
                   'and no rearm after restoration', flush=True)
 
+        stop(laptop)
         stop(robot)
         assert robot.returncode == 0
         assert log_has(robot_log, 'Final STOP and stationary feedback verified')
@@ -451,6 +527,8 @@ def run(args):
         if goal_node is not None:
             goal_node.destroy_node()
             rclpy.try_shutdown()
+        if paused_amcl is not None:
+            os.kill(paused_amcl, signal.SIGCONT)
         for process in (laptop, robot):
             stop(process)
         uart.close()
@@ -470,7 +548,8 @@ if __name__ == '__main__':
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
-                                     'idle-lidar-loss'),
+                                     'idle-lidar-loss', 'long', 'replan',
+                                     'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),
                             metavar='PUBLIC_DOMAIN')

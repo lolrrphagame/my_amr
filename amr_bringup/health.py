@@ -24,7 +24,7 @@ import time
 from .settings import MODES, NAV2_ACTION, NAV2_MULTI_ACTION, yaml_mapping
 
 NAV_NODES = ('map_server', 'amcl', 'controller_server', 'smoother_server', 'planner_server',
-             'behavior_server', 'bt_navigator', 'waypoint_follower', 'velocity_smoother')
+             'behavior_server', 'bt_navigator', 'waypoint_follower')
 
 
 class PublicHealth:
@@ -33,8 +33,8 @@ class PublicHealth:
         from tools.amr_nav2_source import FeedbackWindow
         from action_msgs.msg import GoalStatus, GoalStatusArray
         from action_msgs.srv import CancelGoal
-        from lifecycle_msgs.msg import State
-        from lifecycle_msgs.srv import GetState
+        from nav2_msgs.srv import ManageLifecycleNodes
+        from std_srvs.srv import Trigger
         from nav2_msgs.action import NavigateToPose
         from rcl_interfaces.msg import ParameterType
         from rcl_interfaces.srv import GetParameters
@@ -58,13 +58,14 @@ class PublicHealth:
         self.health.subscribe(self.node)
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self.node, spin_thread=False)
-        self.lifecycle = {name: self.node.create_client(GetState, f'/{name}/get_state')
-                          for name in NAV_NODES} if self.navigation else {}
+        self.lifecycle = {
+            name: self.node.create_client(Trigger, f'/lifecycle_manager_{name}/is_active')
+            for name in ('localization', 'navigation')
+        } if self.navigation else {}
         self.pending = {}
         self.active = {}
         self.next_query = 0.
-        self.active_id = State.PRIMARY_STATE_ACTIVE
-        self.request = GetState.Request
+        self.request = Trigger.Request
         self.get_params = GetParameters.Request
         self.double_parameter = ParameterType.PARAMETER_DOUBLE
         self.params = None
@@ -72,7 +73,12 @@ class PublicHealth:
         self.active_goals = {}
         self.cancel_clients = {}
         self.cancel_request = CancelGoal.Request
+        self.nav_paused = False
+        self.lifecycle_manager = None
+        self.manage_request = ManageLifecycleNodes.Request
         if self.navigation:
+            self.lifecycle_manager = self.node.create_client(
+                ManageLifecycleNodes, '/lifecycle_manager_navigation/manage_nodes')
             self.params = self.node.create_client(GetParameters, '/amcl/get_parameters')
             self.action = ActionClient(self.node, NavigateToPose, NAV2_ACTION)
 
@@ -106,6 +112,37 @@ class PublicHealth:
             if client.service_is_ready():
                 client.call_async(self.cancel_request())
 
+    def set_navigation_active(self, active):
+        if active != self.nav_paused:
+            return
+        request = self.manage_request()
+        request.command = request.RESUME if active else request.PAUSE
+        if not self.lifecycle_manager.wait_for_service(timeout_sec=1.):
+            raise RuntimeError('Nav2 lifecycle manager unavailable')
+        future = self.lifecycle_manager.call_async(request)
+        due = time.monotonic() + 5.
+        while not future.done() and time.monotonic() < due:
+            self.loop()
+        if not future.done() or not future.result().success:
+            raise RuntimeError('Nav2 lifecycle transition failed')
+        self.nav_paused = not active
+        pending = self.pending.pop('navigation', None)
+        if pending is not None:
+            pending[0].cancel()
+        self.active['navigation'] = (active, time.monotonic())
+
+    def feedback_failures(self):
+        wall = time.time_ns()
+        return [self.health.describe(sensor, wall) for sensor in self.health.failures(wall)
+                if sensor != 'localization' or self.navigation]
+
+    def inactive_managers(self, *, recovering=False):
+        now = time.monotonic()
+        return [name for name in self.lifecycle if
+                (name != 'navigation' or not recovering) and not (
+                    self.active.get(name, (False, 0.))[0]
+                    and now - self.active[name][1] < 2.)]
+
     def loop(self, timeout=.02):
         self.rclpy.spin_once(self.node, timeout_sec=timeout)
         now = time.monotonic()
@@ -122,7 +159,7 @@ class PublicHealth:
                             self.health.stamps['localization'] = 0
                         self.tolerance = value
                 else:
-                    self.active[key] = (result.current_state.id == self.active_id, now)
+                    self.active[key] = (result.success, now)
             elif now - sent >= 2.:
                 future.cancel()
                 del self.pending[key]
@@ -135,11 +172,9 @@ class PublicHealth:
                 request = self.get_params(names=['transform_tolerance'])
                 self.pending['tolerance'] = (self.params.call_async(request), now)
 
-    def failures(self):
+    def failures(self, *, recovering=False):
         from rclpy.time import Time
 
-        wall = time.time_ns()
-        now = time.monotonic()
         result = []
         expected = ('robot_state_publisher',)
         if self.navigation:
@@ -155,16 +190,12 @@ class PublicHealth:
             count = self.node.count_publishers(topic)
             if count != 1:
                 result.append(f'{label} has {count} publishers on {topic} (expected one)')
-        for sensor in self.health.failures(wall):
-            if sensor == 'localization' and not self.navigation:
-                continue
-            result.append(self.health.describe(sensor, wall))
+        result.extend(self.feedback_failures())
         frame = 'map' if self.mode != 'teleop' else 'odom'
         if not self.tf.can_transform(frame, 'laser_frame', Time()):
             result.append(f'TF {frame} → laser_frame missing')
         if self.navigation:
-            inactive = [name for name in self.lifecycle if not (
-                self.active.get(name, (False, 0.))[0] and now - self.active[name][1] < 2.)]
+            inactive = self.inactive_managers(recovering=recovering)
             if inactive:
                 result.append('inactive/unconfirmed lifecycle: ' + ', '.join(inactive))
             if self.tolerance is None:
