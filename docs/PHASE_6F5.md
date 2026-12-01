@@ -70,8 +70,30 @@ The updated Pi and laptop overlays built, and deployed code checksums
 matched. With `stationary_only:=true`, the Pi linked to ESP32, started
 LiDAR in Sensitivity mode, and reported verified STOP while the laptop
 waited for an initial pose. AMCL did not receive a pose during this run,
-so the physical check covered startup and passive feedback, and the full
-post-pose readiness check remains pending. Laptop shutdown returned the
+so the physical check covered startup and passive feedback, and left the full
+post-pose readiness check for the follow-up below. Laptop shutdown returned the
 Pi to read-only mode and reported verified STOP. Pi shutdown verified
 STOP again and freed both serial devices. All Goal tests for this phase
 used the full-stack mock.
+
+
+### Automated stationary follow-up
+
+Both real launches started from closed terminals with
+`stationary_only:=true` on the laptop. A diagnostic seed from the prior
+session passed the startup interlocks but fit the live scan poorly
+(p50/p90 36.5/199.3 cm). AMCL’s native global localization and
+20 no-motion updates produced a candidate near
+`(-0.62 m, -0.24 m, -0.162 rad)`. Scan endpoint distances to occupied
+map-cell centers were p50/p90 9.4/26.8 cm at that candidate.
+
+On a second clean start, the diagnostic used that candidate as an
+approximate initial pose. Live feedback, Adapter ownership and stationary
+STOP all passed. After completion, the live scan/map residual was
+p50/p90 7.0/27.3 cm. The diagnostic measured alignment against the
+saved map without independent ground truth. Drive authorization stayed
+disabled. Shutdown verified final STOP and released both serial
+devices. The diagnostic poses were temporary and the operator workflow
+still uses 2D Pose Estimate. No AMCL settings changed.
+
+Logs are in `~/amr_debug/phase6f5/auto-stationary.731l7k/`.
