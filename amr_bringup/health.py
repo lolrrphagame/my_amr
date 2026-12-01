@@ -31,7 +31,7 @@ NAV_NODES = ('map_server', 'amcl', 'controller_server', 'smoother_server', 'plan
 class PublicHealth:
     def __init__(self, mode, amcl_params, control_dir, *, handle_signals=True):
         sys.path.insert(0, str(control_dir))
-        from tools.amr_nav2_source import FeedbackWindow
+        from tools.amr_nav2_source import FeedbackWindow, is_web_goal, web_goal_owned
         from action_msgs.msg import GoalStatus, GoalStatusArray
         from action_msgs.srv import CancelGoal
         from nav2_msgs.srv import ManageLifecycleNodes
@@ -73,6 +73,11 @@ class PublicHealth:
         self.params = None
         self.action = None
         self.active_goals = {}
+        self.web_only = self.navigation and os.environ.get('AMR_WEB_CONTROL') == '1'
+        self.web_goal_owned = web_goal_owned
+        self.is_web_goal = is_web_goal
+        self.unowned_goals = {}
+        self.next_web_cancel = 0.
         self.cancel_clients = {}
         self.cancel_request = CancelGoal.Request
         self.nav_paused = False
@@ -91,8 +96,11 @@ class PublicHealth:
                                GoalStatus.STATUS_CANCELING)
 
             def observe_goals(message, name):
-                self.active_goals[name] = any(state.status in active_statuses
-                                              for state in message.status_list)
+                active = [state.goal_info for state in message.status_list
+                          if state.status in active_statuses]
+                self.active_goals[name] = bool(active)
+                if name != '/follow_path':
+                    self.unowned_goals[name] = active
 
             for name in ('/follow_waypoints', NAV2_ACTION, NAV2_MULTI_ACTION, '/follow_path'):
                 self.node.create_subscription(
@@ -106,6 +114,8 @@ class PublicHealth:
         if self.monitor is None:
             self.monitor = self.node.create_publisher(
                 self.monitor_message, '/amr/navigation_state', self.monitor_qos)
+        state['web_control'] = self.web_only
+        state['sent_monotonic_ns'] = time.monotonic_ns()
         self.monitor.publish(self.monitor_message(data=json.dumps(state, allow_nan=False)))
 
     @property
@@ -160,6 +170,17 @@ class PublicHealth:
     def loop(self, timeout=.02):
         self.rclpy.spin_once(self.node, timeout_sec=timeout)
         now = time.monotonic()
+        if now >= self.next_web_cancel:
+            self.next_web_cancel = now + .25
+            for name, goals in self.unowned_goals.items():
+                client = self.cancel_clients[name]
+                for goal in goals:
+                    forbidden = (not self.web_goal_owned(goal.goal_id) if self.web_only
+                                 else self.is_web_goal(goal.goal_id))
+                    if forbidden and client.service_is_ready():
+                        request = self.cancel_request()
+                        request.goal_info.goal_id = goal.goal_id
+                        client.call_async(request)
         for key, (future, sent) in list(self.pending.items()):
             if future.done():
                 del self.pending[key]

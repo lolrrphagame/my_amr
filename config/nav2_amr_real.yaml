@@ -125,7 +125,7 @@ controller_server:
       yaw_goal_tolerance: 0.2
       stateful: true
     FollowPath:
-      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      plugin: my_amr::FeasibleRpp
       desired_linear_vel: 0.05
       lookahead_dist: 0.3
       min_lookahead_dist: 0.2

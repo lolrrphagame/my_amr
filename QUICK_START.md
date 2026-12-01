@@ -42,3 +42,19 @@ Open **https://192.168.1.7:8443** on the Laptop or phone and sign in with
 the existing LAN account. Use RViz for pose and navigation commands.
 See the [master acceptance report](docs/MASTER_ACCEPTANCE.md) for
 current limits and rollback.
+
+### Web control release after physical acceptance
+
+The standard commands retain RViz control and Dashboard monitoring.
+After verifying physical motion with an accessible E-stop, restart both
+bringups and append `web_control:=true rviz:=false` to the Laptop command
+to select exclusive Web control. Sign in as Operator, click a free map cell,
+set the heading and submit **Set initial pose**. Wait for **READY** and
+**STOP verified** before sending a Goal or a saved route. **Request STOP**
+revokes the current Web task. Physical E-stop remains independent.
+
+For acceptance, use an open, supervised test area. First run a short
+straight Goal and heading change, then a curved route and three waypoints.
+Repeat the short Goal with the Dashboard closed during execution. Verify
+STOP on the Pi, then confirm a new explicit task is required. Keep the
+Bridge/firmware 5 RPM floor for these tests.

@@ -8,7 +8,7 @@ endif()
 
 # Default to C++14
 if(NOT CMAKE_CXX_STANDARD)
-  set(CMAKE_CXX_STANDARD 14)
+  set(CMAKE_CXX_STANDARD 17)
 endif()
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -18,6 +18,19 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
+option(AMR_BUILD_NAV_CONTROLLER "Build the laptop Nav2 controller plugin" ON)
+if(AMR_BUILD_NAV_CONTROLLER)
+  find_package(nav2_core REQUIRED)
+  find_package(nav2_regulated_pure_pursuit_controller REQUIRED)
+  find_package(pluginlib REQUIRED)
+
+  add_library(my_amr_feasible_rpp SHARED src/feasible_rpp.cpp)
+  ament_target_dependencies(my_amr_feasible_rpp
+    nav2_core nav2_regulated_pure_pursuit_controller pluginlib)
+  pluginlib_export_plugin_description_file(nav2_core feasible_rpp.xml)
+  install(TARGETS my_amr_feasible_rpp LIBRARY DESTINATION lib)
+endif()
+
 # uncomment the following section in order to fill in
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)

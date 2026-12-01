@@ -80,7 +80,7 @@ and measured RPM on entering that inhibit condition.
   p50/p90 to 0.098/0.405 m. The robot remained stationary. Both serial
   devices were released on normal shutdown.
 
-## Dashboard and acceptance boundary
+## Dashboard at the master baseline
 
 The existing Caddy and FastAPI LAN deployment can run the Dashboard in
 authenticated ROS 2 monitoring mode. One RCLPY executor on the Laptop
@@ -108,3 +108,84 @@ out a baseline. The Pi source backup is
 extract it under `/home/ubuntu` and rebuild the existing overlay using
 the [deployment commands](PHASE_6F3.md#deployment). The stateful
 Dashboard account store and Caddy CA are outside the checkout.
+
+## Final completion
+
+`my_amr::FeasibleRpp` derives from the Humble RPP plugin. It uses the
+original planner output, slowdown rules and collision checks. Commands
+already feasible at the wheels retain their original values. For an
+unsupported arc the plugin scales linear and angular velocity together
+when both wheels can reach 5.55 RPM inside the active speed cap, angular
+limit and Bridge wheel ceiling including trim reserve. The reproduced
+0.030 m/s and 0.087 rad/s request scales to about 0.045 m/s and 0.130
+rad/s. If that arc is infeasible, RPP checks a turn toward the target and
+recomputes the arc on the next control iteration. The actual adjusted
+Twist passes the stock collision projection over its full time horizon.
+The firmware floor, PI, gain settings, Progress Checker, costmaps and
+maximum velocities are retained. Earlier characterization below 5 RPM
+was conducted with the wheels raised and does not justify loaded motion
+below the existing floor.
+
+The previous offset-obstacle mock was repeated with the same costmap
+and disturbance. It passed with a lateral detour, Goal success and verified
+STOP. Startup, long Goal and idle-duration results in the earlier section
+describe the master baseline. The current regression checks changed
+wheel and browser paths directly. ROS wheel staging and the motor Bridge
+retain measured STOP and source watchdogs.
+
+The 797.5 ms sample was measured on the Pi from the LiDAR driver during
+its blocking scan read, before inter-host DDS. Its cause within USB,
+sensor or driver scheduling is unresolved. The LiDAR driver, mode and
+freshness deadlines were retained. The existing safety pause and fresh
+Goal requirement remain active.
+
+### Dashboard control and release
+
+Run the standard launcher for monitoring. After physical acceptance,
+start Laptop Navigation with `web_control:=true` to grant the local
+Dashboard exclusive motion mode. Switch back by stopping both bringups
+with verified STOP and starting with the default settings. The Dashboard
+runs on the same Laptop and under the same Linux user as the Nav2 source.
+RViz motion requests are canceled in Web mode. Dashboard-tagged requests
+are canceled in standard RViz mode.
+
+The Dashboard submits native NavigateToPose and NavigateThroughPoses.
+The browser stores its own named points, ordering and Home. Operator
+controls include map selection, AMCL Initial Pose, Goal, route, Go Home,
+Cancel, STOP and the stationary Nav2 cap settings 0.045/0.050 m/s.
+Observer sessions receive telemetry. Initial Pose and speed changes
+require verified STOP and idle actions. The adjusted cap remains operable
+above the Bridge's loaded-motion floor. The current Real interface keeps
+manual hold-to-drive unavailable because this configuration has no
+accepted collision-checked teleoperation path.
+
+A single same-user file lock binds a tagged native Goal UUID to the Web
+owner. The source checks lock ownership and a 250 ms monotonic expiry
+before forwarding motion. The backend renews only while its ROS timer and
+authenticated browser connection remain healthy. Dropping the lock
+prevents further admission even when native cancel is delayed. SIGKILL
+releases the lock in the kernel. An expired lock cannot renew, and the
+guard cancels the exact invalid native task. Ordinary native RViz tasks
+remain independent of passive Dashboard clients. The browser heartbeat
+only monitors its connection, so it imposes no mission-duration limit.
+
+In the full-stack mock, an unowned RViz request in Web mode canceled
+without motion. The genuine Dashboard ROS executor submitted a three-point
+route, changed the speed cap, rejected a request for 0.10 m/s and provided
+an AMCL seed. Backend SIGKILL and lost browser ownership verified STOP,
+and a subsequent new task used a new UUID. Real motion under Web ownership
+remains pending. In the isolated Pi check, the Dashboard ROS client
+published a real AMCL initial pose, received the resulting TF and
+projected scan, and both native action interfaces were discovered.
+The production robot stayed in stationary verification mode through
+verified STOP and serial release.
+
+### Final rollback
+
+Pre-edit local bundles and the original YAML and backup are in
+`~/amr-completion-preedit.oxJBZ6/`. The previous revisions are app
+`3292905`, control `f9e3d33`, Dashboard `8c0deb2`. The Pi backup is
+`~/amr-backups/completion-predeploy.tar.gz`. Stop both bringups and verify
+STOP before restoring both Pi source directories. The Pi overlay build
+uses `--cmake-args -DAMR_BUILD_NAV_CONTROLLER=OFF` since the controller
+runs on the Laptop. Rebuild the Laptop overlay and Dashboard separately.

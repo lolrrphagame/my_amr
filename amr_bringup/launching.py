@@ -151,6 +151,7 @@ def launch_description(role, default_mode):
         declarations.extend([
             DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
             DeclareLaunchArgument('rviz_config', default_value=''),
+            DeclareLaunchArgument('web_control', default_value='false', choices=['true', 'false']),
             DeclareLaunchArgument('stationary_only', default_value='false',
                                   choices=['true', 'false']),
         ])
@@ -197,7 +198,9 @@ def launch_description(role, default_mode):
                     cmd = [executable('activate'), '--automatic']
                     if argument('stationary_only') == 'true':
                         cmd.append('--stationary-only')
-                    actions.append(ExecuteProcess(cmd=cmd, name='navigation_guard', output='full',
+                    env = {'AMR_WEB_CONTROL': '1' if argument('web_control') == 'true' else '0'}
+                    actions.append(ExecuteProcess(cmd=cmd, additional_env=env,
+                                                  name='navigation_guard', output='full',
                                                   sigterm_timeout='8'))
                     return [GroupAction(actions=actions)]
             control = Path(settings.get('control_dir', settings['laptop_control'])).expanduser()

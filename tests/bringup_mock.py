@@ -216,6 +216,7 @@ def run(args):
     os.close(slave)
     robot = laptop = None
     goal_node = paused_amcl = None
+    web_process = None
     width = 240 if args.scenario in ('long', 'replan') else 80
     try:
         env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
@@ -262,6 +263,8 @@ def run(args):
         )))
         common = [f'config:={config}']
         nav_args = [f'nav2_params:={args.nav2_params}'] if args.nav2_params else []
+        if args.scenario == 'web':
+            nav_args.append('web_control:=true')
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
         robot = launch('robot_bringup', robot_log, env, *common)
         laptop = launch('navigation', laptop_log, env, *common,
@@ -408,6 +411,41 @@ def run(args):
             print('PASS standard FollowWaypoints with three points', flush=True)
             stop(laptop)
             assert robot.poll() is None
+        elif args.scenario == 'web':
+            rejected = send_goal(.8)
+            assert response(rejected.get_result_async(), 8.).status == GoalStatus.STATUS_CANCELED
+            assert uart.commands['V'] == 0
+            web_env = dict(os.environ)
+            web_env['PYTHONPATH'] = str(args.dashboard / 'backend')
+            python = args.dashboard / 'backend/.venv/bin/python'
+            runner = Path(__file__).with_name('ros_web_client.py')
+
+            def web_task(kind):
+                with (directory / f'web-{kind}.log').open('w') as trace:
+                    return subprocess.Popen([python, runner, kind], env=web_env,
+                                            stdout=trace, stderr=subprocess.STDOUT)
+
+            web_process = web_task('route')
+            assert web_process.wait(60.) == 0
+            verified_stop()
+            count = uart.commands['V']
+            web_process = web_task('kill')
+            wait_for(lambda: uart.commands['V'] > count or web_process.poll() is not None,
+                     20., 'Web Goal did not reach mock UART')
+            assert web_process.poll() is None and uart.commands['V'] > count
+            web_process.kill()
+            web_process.wait(5.)
+            verified_stop()
+            count = uart.commands['V']
+            time.sleep(1.)
+            assert uart.commands['V'] == count
+            for operation in ('cancel', 'stop', 'disconnect'):
+                web_process = web_task(operation)
+                assert web_process.wait(25.) == 0
+                verified_stop()
+            assert_ready()
+            print('PASS Web-exclusive source, native route, backend SIGKILL and disconnect STOP',
+                  flush=True)
         elif args.scenario == 'through':
             through = ActionClient(goal_node, NavigateThroughPoses, '/navigate_through_poses')
             assert through.wait_for_server(5.)
@@ -564,6 +602,9 @@ def run(args):
         if goal_node is not None:
             goal_node.destroy_node()
             rclpy.try_shutdown()
+        if web_process is not None and web_process.poll() is None:
+            web_process.kill()
+            web_process.wait(5.)
         if paused_amcl is not None:
             os.kill(paused_amcl, signal.SIGCONT)
         for process in (laptop, robot):
@@ -582,12 +623,14 @@ if __name__ == '__main__':
                             default=Path('~/dev_ws/install/setup.bash').expanduser())
         parser.add_argument('--rviz', action='store_true')
         parser.add_argument('--nav2-params', type=Path)
+        parser.add_argument('--dashboard', type=Path,
+                            default=Path('~/Projects/PBL4_Dashboard').expanduser())
         parser.add_argument('--startup-only', action='store_true')
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'replan',
-                                     'lifecycle-inactive',
+                                     'lifecycle-inactive', 'web',
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),

@@ -1,0 +1,5 @@
+<library path="my_amr_feasible_rpp">
+  <class type="my_amr::FeasibleRpp" base_class_type="nav2_core::Controller">
+    <description>Humble RPP with curvature-preserving wheel setpoint feasibility.</description>
+  </class>
+</library>
