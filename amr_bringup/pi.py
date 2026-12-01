@@ -244,7 +244,8 @@ class Authority:
         command = message.get('command')
         if command == 'heartbeat':
             return
-        if command == 'stationary' and self.stage == 'passive' and stationary(self.bridge_status):
+        if (command == 'stationary' and not self.nav2 and self.stage == 'passive'
+                and stationary(self.bridge_status)):
             if not self.nav2 and not self.args.legacy_teleop:
                 raise ValueError('Teleop motion disabled. See the teleop transport note.')
             self.start('stationary')
@@ -289,7 +290,7 @@ def serve(args):
         connection = channel = None
         lease_at = 0.
         try:
-            authority.start('passive')
+            authority.start('stationary' if authority.nav2 else 'passive')
             while True:
                 try:
                     authority.poll(channel)
@@ -309,7 +310,11 @@ def serve(args):
                     channel.send(event='hello', mode=args.mode, public_domain=public,
                                  authority_domain=domain,
                                  laptop=args.laptop, legacy=args.legacy_teleop,
-                                 native_navigation=authority.nav2)
+                                 automatic_navigation=(authority.nav2
+                                                       and authority.stage == 'stationary'))
+                    if authority.nav2 and authority.session is not None:
+                        channel.send(event='staged', stage=authority.stage,
+                                     session=authority.session)
                     lease_at = time.monotonic()
                 if channel is not None:
                     try:
@@ -319,7 +324,8 @@ def serve(args):
                             lease_at = time.monotonic()
                             authority.request(message)
                             lease_at = time.monotonic()
-                        if not closing and time.monotonic() - lease_at >= LEASE_SECONDS:
+                        if (not authority.nav2 and not closing
+                                and time.monotonic() - lease_at >= LEASE_SECONDS):
                             raise EOFError('Activation lease expired')
                     except (EOFError, OSError, RuntimeError, ValueError) as exc:
                         if authority.bridge is None:

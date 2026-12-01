@@ -52,6 +52,10 @@ def critical_exit(event, context):
     if context.is_shutdown:
         return []
     reason = f'{event.process_name} exited ({event.returncode})'
+    if event.process_name.startswith('navigation_guard-'):
+        if event.returncode:
+            get_logger('amr_bringup').error(reason + '. Check STOP and restart after repair.')
+        return []
     logger = get_logger('amr_bringup')
     report = logger.error if event.returncode else logger.info
     report(reason + '. Shutting down bringup. See the component logs.')
@@ -147,6 +151,8 @@ def launch_description(role, default_mode):
         declarations.extend([
             DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
             DeclareLaunchArgument('rviz_config', default_value=''),
+            DeclareLaunchArgument('stationary_only', default_value='false',
+                                  choices=['true', 'false']),
         ])
 
     def start(context):
@@ -187,6 +193,13 @@ def launch_description(role, default_mode):
                 rviz_config = (argument('rviz_config') or settings.get('rviz_config', 'default')
                                if argument('rviz') == 'true' else None)
                 actions.extend(laptop_actions(settings, mode, rviz_config))
+                if mode == 'navigation':
+                    cmd = [executable('activate'), '--automatic']
+                    if argument('stationary_only') == 'true':
+                        cmd.append('--stationary-only')
+                    actions.append(ExecuteProcess(cmd=cmd, name='navigation_guard', output='full',
+                                                  sigterm_timeout='8'))
+                    return [GroupAction(actions=actions)]
             control = Path(settings.get('control_dir', settings['laptop_control'])).expanduser()
             actions.append(ExecuteProcess(
                 cmd=[executable('amr_bringup_health'), '--mode', mode,

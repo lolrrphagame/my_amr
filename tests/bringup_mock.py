@@ -82,7 +82,8 @@ def fake_lidar():
             ry = ((1.95 if dy > 0 else -1.95) - y) / dy if abs(dy) > 1e-7 else 8.
             message.ranges.append(min(rx, ry, 8.))
         scan.publish(message)
-        if not initialized and initial.get_subscription_count():
+        if (not initialized and initial.get_subscription_count()
+                and Path(os.environ['AMR_MOCK_START_POSE']).exists()):
             start = PoseWithCovarianceStamped()
             start.header.frame_id = 'map'
             start.header.stamp = odometry.header.stamp
@@ -202,11 +203,11 @@ def run(args):
     lidar, slave = pty.openpty()
     lidar_path = os.ttyname(slave)
     os.close(slave)
-    robot = laptop = operator = None
-    console = None
+    robot = laptop = None
     goal_node = None
     try:
-        env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'))
+        env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
+                   AMR_MOCK_START_POSE=str(directory / 'start-pose'))
         # Keep ROS domains and local activation sockets independent of live bringup.
         runtime = directory / 'runtime'
         runtime.mkdir(mode=0o700)
@@ -249,15 +250,17 @@ def run(args):
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
         robot = launch('robot_bringup', robot_log, env, *common)
         laptop = launch('navigation', laptop_log, env, *common,
-                        'rviz:=true' if args.rviz else 'rviz:=false')
+                        'rviz:=true' if args.rviz else 'rviz:=false',
+                        f'stationary_only:={str(args.stationary_only).lower()}')
 
         def log_has(log, text):
             return text in log.read_text(errors='replace')
 
-        wait_for(lambda: log_has(robot_log, 'passive: UART/ESP32=linked'), 20.,
-                 'Passive bridge unavailable')
-        wait_for(lambda: log_has(laptop_log, 'Public feedback verified'), 25.,
-                 'Public readiness failed')
+        wait_for(lambda: log_has(robot_log, 'stationary: UART/ESP32=linked'), 20.,
+                 'Disarmed bridge unavailable')
+        wait_for(lambda: log_has(laptop_log, 'Waiting for public feedback'), 20.,
+                 'Expected readiness to wait for a pose')
+        assert not log_has(laptop_log, 'Navigation ready.')
         assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
         duplicate = launch('navigation', directory / 'duplicate.log', env, *common, 'rviz:=false')
         assert duplicate.wait(10.) != 0
@@ -272,66 +275,28 @@ def run(args):
         else:
             os.close(fd)
             raise AssertionError('A second UART opener bypassed the kernel exclusive claim')
-        print('PASS real launches ready, duplicate launches and UART opener denied', flush=True)
-        if args.startup_only:
+        print('PASS disarmed startup before pose, duplicate launches and UART opener denied',
+              flush=True)
+        Path(env['AMR_MOCK_START_POSE']).touch()
+        ready_marker = ('Final STOP and stationary feedback verified on the Pi.'
+                        if args.stationary_only else 'Navigation ready.')
+        wait_for(lambda: log_has(laptop_log, ready_marker), 35., 'Automatic readiness failed')
+        assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
+        if args.stationary_only or args.startup_only:
+            stop(laptop)
             stop(robot)
             assert robot.returncode == 0
             assert log_has(robot_log, 'Final STOP and stationary feedback verified')
             assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
-            print('PASS disarmed startup and verified STOP on Ctrl+C', flush=True)
+            print('PASS disarmed readiness and verified STOP on shutdown', flush=True)
             return
+        # One bridge remains open through readiness and serving multiple Goals.
+        assert not log_has(robot_log, 'Final STOP and stationary feedback verified')
+        guard_match = re.search(r'\[navigation_guard-\d+\]: process started with pid \[(\d+)\]',
+                                laptop_log.read_text())
+        assert guard_match
+        guard_pid = int(guard_match.group(1))
 
-        console, slave = pty.openpty()
-        activate = ['ros2', 'run', 'my_amr', 'activate']
-        if args.stationary_only:
-            activate.extend(['--stationary-only', '--refine-amcl'])
-        operator = subprocess.Popen(activate, env=env, stdin=slave,
-                                    stdout=slave, stderr=slave, start_new_session=True)
-        os.close(slave)
-        output = bytearray()
-
-        def read_operator():
-            with (directory / 'operator.log').open('wb') as log:
-                while True:
-                    try:
-                        chunk = os.read(console, 8192)
-                    except OSError:
-                        return
-                    log.write(chunk)
-                    log.flush()
-                    output.extend(chunk)
-
-        thread = threading.Thread(target=read_operator, daemon=True)
-        thread.start()
-
-        def expect(text, seconds):
-            wait_for(lambda: text.encode() in output, seconds,
-                     f'Activation did not report {text}; see operator.log')
-
-        expect('Type VERIFY_STATIONARY:', 40.)
-        assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
-        os.write(console, b'VERIFY_STATIONARY\n')
-        if args.stationary_only:
-            expect('Type VERIFY_ALIGNMENT:', 40.)
-            assert b'Observed a new AMCL pose after the no-motion request' in output
-            os.write(console, b'VERIFY_ALIGNMENT\n')
-            expect('Final STOP and stationary feedback verified on the Pi.', 300.)
-            assert 'ACTIVATE_MOTION' not in output.decode()
-            assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
-            assert not uart.firmware.armed and not uart.firmware.running
-            assert robot.poll() is None and laptop.poll() is None
-            assert operator.wait(10.) == 0
-            print('PASS AMCL update, stationary-only preflight and final verified STOP',
-                  flush=True)
-            return
-        expect('Stationary verification passed.', 300.)
-        assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
-        expect('Type ACTIVATE_MOTION:', 160.)
-        assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
-        os.write(console, b'ACTIVATE_MOTION\n')
-        expect('Motion authorized with verified stationary STOP.', 40.)
-
-        assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
         if args.scenario != 'idle-lidar-loss':
             import rclpy
             from action_msgs.msg import GoalStatus
@@ -393,7 +358,7 @@ def run(args):
             # The wall in the synthetic map is lethal. The abort must leave the grant healthy.
             result(send_goal(1.975, 0.), GoalStatus.STATUS_ABORTED)
             verified_stop()
-            assert operator.poll() is None
+            assert not log_has(laptop_log, 'Activation stopped')
             velocity = uart.commands['V']
             result(send_goal(.54), GoalStatus.STATUS_SUCCEEDED)
             verified_stop()
@@ -422,20 +387,16 @@ def run(args):
             verified_stop()
             print('PASS standard FollowWaypoints', flush=True)
 
-            os.killpg(operator.pid, signal.SIGINT)
-            assert operator.wait(10.) == 0
-            expect('Final STOP and stationary feedback verified on the Pi.', 2.)
-            assert_ready()
+            stop(laptop)
+            assert robot.poll() is None
         elif args.scenario == 'idle-lidar-loss':
             scan_pause = Path(env['AMR_MOCK_PAUSE_SCAN'])
             scan_pause.touch()
-            assert operator.wait(10.) == 1
+            wait_for(lambda: log_has(laptop_log, 'Activation stopped'), 10., 'Guard alive')
             assert log_has(robot_log, 'Navigation feedback interlock: scan')
             verified_stop()
-            prior = laptop_log.read_text().count('Public feedback verified')
             scan_pause.unlink()
-            wait_for(lambda: laptop_log.read_text().count('Public feedback verified') > prior,
-                     8., 'Public feedback did not recover')
+            time.sleep(1.)
             assert_ready()
             assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
             print('PASS idle feedback loss locked movement; feedback recovered in bringup',
@@ -449,27 +410,30 @@ def run(args):
             if args.scenario == 'lidar-loss':
                 Path(env['AMR_MOCK_PAUSE_SCAN']).touch()
             else:
-                children = Path(f'/proc/{operator.pid}/task/{operator.pid}/children')
-                activation_pid, = children.read_text().split()
-                children = Path(f'/proc/{activation_pid}/task/{activation_pid}/children')
-                source_pid, = [int(pid) for pid in children.read_text().split()
-                               if b'amr_bringup.worker\x00source\x00'
-                               in Path(f'/proc/{pid}/cmdline').read_bytes()]
-                os.kill(source_pid, signal.SIGSTOP)
+                children = Path(f'/proc/{guard_pid}/task/{guard_pid}/children')
+                kind = b'amr_bringup_pi\x00connect' if args.scenario == 'transport-loss' else None
+                child_pid, = [int(pid) for pid in children.read_text().split()
+                              if (kind and kind in Path(f'/proc/{pid}/cmdline').read_bytes()
+                                  or not kind and b'amr_bringup.worker\x00source\x00'
+                                  in Path(f'/proc/{pid}/cmdline').read_bytes())]
+                if args.scenario == 'transport-loss':
+                    os.killpg(child_pid, signal.SIGKILL)
+                else:
+                    os.kill(child_pid, signal.SIGSTOP)
             wait_for(lambda: log_has(robot_log, 'Navigation locked:'), 8.,
                      'Pi did not revoke the navigation grant')
             verified_stop()
             if args.scenario == 'lidar-loss':
                 Path(env['AMR_MOCK_PAUSE_SCAN']).unlink()
-            else:
+            elif args.scenario == 'source-loss':
                 try:
-                    os.kill(source_pid, signal.SIGCONT)
+                    os.kill(child_pid, signal.SIGCONT)
                 except ProcessLookupError:
                     pass
             assert response(pending, 8.).status in (GoalStatus.STATUS_CANCELED,
                                                     GoalStatus.STATUS_ABORTED)
             assert log_has(laptop_log, 'Goal canceled')
-            assert operator.wait(10.) == 1
+            wait_for(lambda: log_has(laptop_log, 'Activation stopped'), 10., 'Guard alive')
             assert_ready()
             arms, velocity = uart.commands['ARM_CONT'], uart.commands['V']
             time.sleep(2.)
@@ -487,16 +451,8 @@ def run(args):
         if goal_node is not None:
             goal_node.destroy_node()
             rclpy.try_shutdown()
-        if operator and operator.poll() is None:
-            os.killpg(operator.pid, signal.SIGINT)
-            try:
-                operator.wait(10.)
-            except subprocess.TimeoutExpired:
-                stop(operator)
-        for process in (operator, robot, laptop):
+        for process in (laptop, robot):
             stop(process)
-        if console is not None:
-            os.close(console)
         uart.close()
         os.close(lidar)
 
@@ -513,7 +469,8 @@ if __name__ == '__main__':
         parser.add_argument('--startup-only', action='store_true')
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
-                            choices=('multi', 'source-loss', 'lidar-loss', 'idle-lidar-loss'),
+                            choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
+                                     'idle-lidar-loss'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),
                             metavar='PUBLIC_DOMAIN')
