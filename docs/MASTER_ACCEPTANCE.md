@@ -117,9 +117,9 @@ already feasible at the wheels retain their original values. For an
 unsupported arc the plugin scales linear and angular velocity together
 when both wheels can reach 5.55 RPM inside the active speed cap, angular
 limit and Bridge wheel ceiling including trim reserve. The reproduced
-0.030 m/s and 0.087 rad/s request scales to about 0.045 m/s and 0.130
-rad/s. If that arc is infeasible, RPP checks a turn toward the target and
-recomputes the arc on the next control iteration. The actual adjusted
+3.72/9.46 RPM pair would require roughly 5.55/14.1 RPM, above the
+14 RPM command ceiling after sync reserve. RPP checks a turn toward the
+target for such an arc and recomputes on the next control iteration. The actual adjusted
 Twist passes the stock collision projection over its full time horizon.
 The firmware floor, PI, gain settings, Progress Checker, costmaps and
 maximum velocities are retained. Earlier characterization below 5 RPM
