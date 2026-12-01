@@ -1,4 +1,4 @@
-# AMR Phase 6F.6 quick start
+# PBL4 AMR quick start
 
 Start with the previous launches closed. Keep the physical E-stop accessible.
 Use an Ubuntu desktop terminal for RViz and keep the existing authenticated
@@ -31,3 +31,14 @@ for a different saved map. The default map is
 AMCL can perform a native standstill update if needed. See the
 [AMCL measurements](docs/PHASE_6F4.md#amcl-convergence).
 [Phase 6F.6](docs/PHASE_6F6.md) records the architecture, verification and rollback.
+
+## Optional Dashboard · Laptop
+
+```bash
+cd ~/Projects/PBL4_Dashboard && ./start-dashboard-ros.sh
+```
+
+Open **https://192.168.1.7:8443** on the Laptop or phone and sign in with
+the existing LAN account. Use RViz for pose and navigation commands.
+See the [master acceptance report](docs/MASTER_ACCEPTANCE.md) for
+current limits and rollback.

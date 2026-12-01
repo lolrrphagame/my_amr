@@ -14,6 +14,7 @@
 
 """Public ROS graph and measurement checks shared by launch and activation."""
 import argparse
+import json
 from collections import Counter
 import math
 import os
@@ -35,6 +36,7 @@ class PublicHealth:
         from action_msgs.srv import CancelGoal
         from nav2_msgs.srv import ManageLifecycleNodes
         from std_srvs.srv import Trigger
+        from std_msgs.msg import String
         from nav2_msgs.action import NavigateToPose
         from rcl_interfaces.msg import ParameterType
         from rcl_interfaces.srv import GetParameters
@@ -74,6 +76,9 @@ class PublicHealth:
         self.cancel_clients = {}
         self.cancel_request = CancelGoal.Request
         self.nav_paused = False
+        self.monitor = None
+        self.monitor_message = String
+        self.monitor_qos = qos_profile_action_status_default
         self.lifecycle_manager = None
         self.manage_request = ManageLifecycleNodes.Request
         if self.navigation:
@@ -96,6 +101,12 @@ class PublicHealth:
                     qos_profile_action_status_default)
                 self.cancel_clients[name] = self.node.create_client(
                     CancelGoal, name + '/_action/cancel_goal')
+
+    def publish_navigation_state(self, **state):
+        if self.monitor is None:
+            self.monitor = self.node.create_publisher(
+                self.monitor_message, '/amr/navigation_state', self.monitor_qos)
+        self.monitor.publish(self.monitor_message(data=json.dumps(state, allow_nan=False)))
 
     @property
     def unresolved_goals(self):
@@ -136,12 +147,15 @@ class PublicHealth:
         return [self.health.describe(sensor, wall) for sensor in self.health.failures(wall)
                 if sensor != 'localization' or self.navigation]
 
+    def confirmed_inactive_managers(self):
+        return [name for name, (active, _) in self.active.items() if not active]
+
     def inactive_managers(self, *, recovering=False):
         now = time.monotonic()
         return [name for name in self.lifecycle if
                 (name != 'navigation' or not recovering) and not (
                     self.active.get(name, (False, 0.))[0]
-                    and now - self.active[name][1] < 2.)]
+                    and (recovering or now - self.active[name][1] < 2.))]
 
     def loop(self, timeout=.02):
         self.rclpy.spin_once(self.node, timeout_sec=timeout)

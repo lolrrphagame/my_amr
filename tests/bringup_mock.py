@@ -246,7 +246,7 @@ def run(args):
         mock_ssh.chmod(0o755)
         env['PATH'] = str(local_bin) + ':' + env['PATH']
         local_chrony = local_bin / 'chronyc'
-        local_chrony.write_text('#!/bin/bash\nprintf "Leap status     : Normal\\n"\n')
+        local_chrony.write_text('#!/bin/bash\nexit 1\n')
         local_chrony.chmod(0o755)
         map_path = directory / 'room.yaml'
         map_path.write_text((args.checkout / 'tests/pi_nav2/room.yaml').read_text())
@@ -261,10 +261,11 @@ def run(args):
             lidar_port=lidar_path, map=str(map_path),
         )))
         common = [f'config:={config}']
+        nav_args = [f'nav2_params:={args.nav2_params}'] if args.nav2_params else []
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
         robot = launch('robot_bringup', robot_log, env, *common)
         laptop = launch('navigation', laptop_log, env, *common,
-                        'rviz:=true' if args.rviz else 'rviz:=false',
+                        *nav_args, 'rviz:=true' if args.rviz else 'rviz:=false',
                         f'stationary_only:={str(args.stationary_only).lower()}')
 
         def log_has(log, text):
@@ -314,7 +315,7 @@ def run(args):
         if args.scenario != 'idle-lidar-loss':
             import rclpy
             from action_msgs.msg import GoalStatus
-            from nav2_msgs.action import FollowWaypoints, NavigateToPose
+            from nav2_msgs.action import FollowWaypoints, NavigateThroughPoses, NavigateToPose
             from rclpy.action import ActionClient
 
             os.environ.update(ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
@@ -392,7 +393,7 @@ def run(args):
             waypoints = ActionClient(goal_node, FollowWaypoints, '/follow_waypoints')
             assert waypoints.wait_for_server(5.)
             route = FollowWaypoints.Goal()
-            for yaw in (math.pi / 3, math.pi / 2):
+            for yaw in (math.pi / 3, math.pi / 2, math.pi / 3):
                 pose = NavigateToPose.Goal().pose
                 pose.header.frame_id = 'map'
                 pose.pose.position.x = .43
@@ -404,10 +405,46 @@ def run(args):
             assert outcome.status == GoalStatus.STATUS_SUCCEEDED
             assert not outcome.result.missed_waypoints
             verified_stop()
-            print('PASS standard FollowWaypoints', flush=True)
-
+            print('PASS standard FollowWaypoints with three points', flush=True)
             stop(laptop)
             assert robot.poll() is None
+        elif args.scenario == 'through':
+            through = ActionClient(goal_node, NavigateThroughPoses, '/navigate_through_poses')
+            assert through.wait_for_server(5.)
+            request = NavigateThroughPoses.Goal()
+            for x in (.38, .70):
+                pose = NavigateToPose.Goal().pose
+                pose.header.frame_id = 'map'
+                pose.pose.position.x = x
+                pose.pose.orientation.w = 1.
+                request.poses.append(pose)
+            result(response(through.send_goal_async(request), 3.),
+                   GoalStatus.STATUS_SUCCEEDED, 50.)
+            verified_stop()
+            print('PASS standard NavigateThroughPoses', flush=True)
+
+        elif args.scenario == 'lifecycle-inactive':
+            from nav2_msgs.srv import ManageLifecycleNodes
+
+            manager = goal_node.create_client(
+                ManageLifecycleNodes, '/lifecycle_manager_localization/manage_nodes')
+            assert manager.wait_for_service(5.)
+            request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.PAUSE)
+            assert response(manager.call_async(request), 7.).success
+            wait_for(lambda: log_has(robot_log, 'lifecycle confirmed inactive: localization'),
+                     8., 'Confirmed lifecycle failure did not lock the Pi')
+            verified_stop()
+            wait_for(lambda: log_has(laptop_log, 'process has died'), 12., 'Guard alive')
+            assert not send_goal(.42).accepted
+            print('PASS confirmed native localization inactive locks motion', flush=True)
+        elif args.scenario == 'idle':
+            result(send_goal(.28), GoalStatus.STATUS_SUCCEEDED)
+            verified_stop()
+            time.sleep(305.)
+            assert_ready()
+            result(send_goal(.54), GoalStatus.STATUS_SUCCEEDED)
+            verified_stop()
+            print('PASS new Goal after 305 s stationary', flush=True)
         elif args.scenario == 'long':
             started = time.monotonic()
             result(send_goal(6.6), GoalStatus.STATUS_SUCCEEDED, 215.)
@@ -544,11 +581,13 @@ if __name__ == '__main__':
         parser.add_argument('--setup', type=Path,
                             default=Path('~/dev_ws/install/setup.bash').expanduser())
         parser.add_argument('--rviz', action='store_true')
+        parser.add_argument('--nav2-params', type=Path)
         parser.add_argument('--startup-only', action='store_true')
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
-                                     'idle-lidar-loss', 'long', 'replan',
+                                     'idle-lidar-loss', 'long', 'idle', 'through', 'replan',
+                                     'lifecycle-inactive',
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),

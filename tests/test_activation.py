@@ -27,6 +27,15 @@ class ActivationTest(unittest.TestCase):
         self.authority.stage = 'stationary'
         self.authority.session = 'a' * 32
 
+    def test_stale_lifecycle_query_is_not_confirmation_of_inactive(self):
+        from amr_bringup.health import PublicHealth
+
+        health = PublicHealth.__new__(PublicHealth)
+        health.lifecycle = dict(localization=None, navigation=None)
+        health.active = dict(localization=(True, 0.), navigation=(False, 0.))
+        self.assertIn('localization', health.inactive_managers())
+        self.assertEqual(health.confirmed_inactive_managers(), ['navigation'])
+
     def test_wrong_session_cannot_enable_adapter(self):
         with patch('amr_bringup.pi.Worker') as worker:
             with self.assertRaisesRegex(ValueError, 'current staged bridge session'):

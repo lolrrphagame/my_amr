@@ -226,7 +226,12 @@ class Authority:
             self.next_report = now + 5.
             summary = self.summary(now, stopped, owned, local, remote)
             print(summary, flush=True)
-            self.event(channel, 'status', summary=summary)
+            fields = ('state', 'requested_body', 'limited_body', 'requested_rpm',
+                      'limited_rpm', 'measured_rpm', 'encoder_ticks', 'stop_reason',
+                      'fault_reason', 'firmware_fault_reason', 'uart_link_ready')
+            drive = {key: self.bridge_status[key] for key in fields if key in self.bridge_status}
+            drive['stop_verified'] = stopped
+            self.event(channel, 'status', summary=summary, authorized=self.authorized, drive=drive)
 
     def summary(self, now, stopped, owned, local, remote):
         elapsed = ''

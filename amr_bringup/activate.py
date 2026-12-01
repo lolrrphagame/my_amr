@@ -76,6 +76,7 @@ class Activation:
         self.pi_closed = False
         self.failure = None
         self.pause_failed = False
+        self.ready = False
 
     def tick(self):
         now = time.monotonic()
@@ -94,9 +95,14 @@ class Activation:
             raise RuntimeError(message['reason'])
         if message and message.get('event') == 'stationary_passed':
             self.stationary_passed = True
-        if message and message.get('event') == 'status' and message['summary'] != self.last_status:
-            self.last_status = message['summary']
-            print(self.last_status, flush=True)
+        if message and message.get('event') == 'status':
+            if message['summary'] != self.last_status:
+                self.last_status = message['summary']
+                print(self.last_status, flush=True)
+            if self.nav2:
+                self.health.publish_navigation_state(
+                    ready=self.ready and message.get('authorized') is True,
+                    reason=self.last_status, drive=message.get('drive', {}))
         self.health.loop()
         if self.tolerance is not None and self.health.tolerance != self.tolerance:
             raise RuntimeError('Live AMCL transform_tolerance changed during activation')
@@ -183,6 +189,8 @@ class Activation:
             self.worker = None
 
     def recover_navigation(self, failures, *, stopped):
+        self.ready = False
+        self.health.publish_navigation_state(ready=False, reason=', '.join(failures))
         print('Navigation paused — ' + ', '.join(failures), flush=True)
         if not stopped:
             self.channel.send(command='pause', session=self.session)
@@ -194,6 +202,8 @@ class Activation:
         healthy_since = None
         while time.monotonic() < due:
             self.tick()
+            if 'localization' in self.health.confirmed_inactive_managers():
+                raise RuntimeError('Nav2 lifecycle confirmed inactive: localization')
             if self.health.unresolved_goals:
                 self.health.cancel_goals()
             if self.health.unresolved_goals or self.health.failures(recovering=True):
@@ -206,6 +216,7 @@ class Activation:
                 self.channel.send(command='resume', session=self.session)
                 self.wait_event('authorized', 2.)
                 self.health.set_navigation_active(True)
+                self.ready = True
                 print('Navigation ready. Previous Goal retired. Select a new Nav2 Goal.',
                       flush=True)
                 return
@@ -246,6 +257,7 @@ class Activation:
             self.channel.send(command='authorize', session=self.session)
             self.navigation_authorized = True
             self.wait_event('authorized', 5.)
+            self.ready = True
             print('Navigation ready. Select a new Nav2 Goal or use Waypoint Mode.',
                   flush=True)
             next_check = 0.
@@ -256,9 +268,9 @@ class Activation:
                 now = time.monotonic()
                 if now >= next_check:
                     next_check = now + .02
-                    inactive = self.health.inactive_managers()
+                    inactive = self.health.confirmed_inactive_managers()
                     if inactive:
-                        raise RuntimeError('Nav2 lifecycle inactive or unavailable: '
+                        raise RuntimeError('Nav2 lifecycle confirmed inactive: '
                                            + ', '.join(inactive))
                     failures = self.health.feedback_failures()
                     if failures:
@@ -351,8 +363,11 @@ def main():
         # Use the configured Ubuntu account and the existing authenticated LAN SSH link.
         clock_log = f'activation-{os.getpid()}'
         error_log = log_dir / f'{clock_log}-error.log'
-        chrony(['bash', '-c'], log_dir / f'{clock_log}-laptop-clock.log')
-        chrony(['ssh', *options, user_host], log_dir / f'{clock_log}-pi-clock.log')
+        # Navigation already proves bounded laptop/Pi clock offset on the motion link.
+        # A separate SSH chronyc command is only needed by legacy activation.
+        if not args.automatic:
+            chrony(['bash', '-c'], log_dir / f'{clock_log}-laptop-clock.log')
+            chrony(['ssh', *options, user_host], log_dir / f'{clock_log}-pi-clock.log')
         control = Path(settings['control_dir'])
         health = PublicHealth(settings['mode'], settings['amcl_params'], control,
                               handle_signals=False)
@@ -375,6 +390,8 @@ def main():
     except (EOFError, OSError, RuntimeError, ValueError) as exc:
         if activation:
             activation.failure = str(exc)
+            if activation.nav2:
+                health.publish_navigation_state(ready=False, fault=True, reason=activation.failure)
         message = f'Activation stopped — {exc}'
         if ssh_log and ssh_log.is_file() and ssh_log.stat().st_size:
             message += f'. See {ssh_log}'
