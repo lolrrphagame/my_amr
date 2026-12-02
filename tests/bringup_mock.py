@@ -24,6 +24,7 @@ import argparse
 import collections
 import errno
 import fcntl
+import json
 import math
 import os
 from pathlib import Path
@@ -221,6 +222,7 @@ def run(args):
     try:
         env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
                    AMR_MOCK_START_POSE=str(directory / 'start-pose'),
+                   AMR_MOCK_INVALID_ODOM=str(directory / 'invalid-odom'),
                    AMR_MOCK_ROOM_END=str(width * .05 - 2.05),
                    AMR_MOCK_OBSTACLE=str(directory / 'obstacle'))
         # Keep ROS domains and local activation sockets independent of live bringup.
@@ -230,6 +232,19 @@ def run(args):
             "from pathlib import Path\nimport sys\n"
             "from amr_bringup import settings\n"
             f"settings.runtime_dir = lambda: Path({str(runtime)!r})\n")
+        if args.scenario == 'recovery':
+            test_setup += (
+                "from nav_msgs.msg import Odometry\nfrom rclpy.publisher import Publisher\n"
+                f"invalid = Path({env['AMR_MOCK_INVALID_ODOM']!r})\n"
+                "original = Publisher.publish\n"
+                "def publish(self, msg):\n"
+                "    if isinstance(msg, Odometry) and invalid.exists():\n"
+                "        invalid.unlink()\n"
+                "        msg.pose.pose.orientation.w = 0.0\n"
+                "        msg.pose.pose.orientation.z = 0.0\n"
+                "    return original(self, msg)\n"
+                "Publisher.publish = publish\n"
+            )
         (directory / 'sitecustomize.py').write_text(test_setup)
         env['PYTHONPATH'] = str(directory) + ':' + env.get('PYTHONPATH', '')
         mock_prefix = directory / 'mock'
@@ -262,11 +277,16 @@ def run(args):
             lidar_port=lidar_path, map=str(map_path),
         )))
         common = [f'config:={config}']
+        legacy = args.scenario in ('source-loss', 'transport-loss', 'lidar-loss', 'idle-lidar-loss',
+                                   'lifecycle-inactive', 'localization-recovery')
+        if legacy:
+            common.append('legacy_navigation:=true')
         nav_args = [f'nav2_params:={args.nav2_params}'] if args.nav2_params else []
         if args.scenario == 'web':
             nav_args.append('web_control:=true')
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
-        robot = launch('robot_bringup', robot_log, env, *common)
+        pi_args = ['stationary_only:=true'] if args.stationary_only and not legacy else []
+        robot = launch('robot_bringup', robot_log, env, *common, *pi_args)
         laptop = launch('navigation', laptop_log, env, *common,
                         *nav_args, 'rviz:=true' if args.rviz else 'rviz:=false',
                         f'stationary_only:={str(args.stationary_only).lower()}')
@@ -274,11 +294,11 @@ def run(args):
         def log_has(log, text):
             return text in log.read_text(errors='replace')
 
-        wait_for(lambda: log_has(robot_log, 'stationary: UART/ESP32=linked'), 20.,
-                 'Disarmed bridge unavailable')
-        wait_for(lambda: log_has(laptop_log, 'Waiting for public feedback'), 20.,
-                 'Expected readiness to wait for a pose')
-        assert not log_has(laptop_log, 'Navigation ready.')
+        bridge_started = 'stationary: UART/ESP32=linked' if legacy else 'UART startup complete'
+        wait_for(lambda: log_has(robot_log, bridge_started), 20., 'Disarmed bridge unavailable')
+        not_ready = 'Waiting for public feedback' if legacy else 'localization valid=False'
+        wait_for(lambda: log_has(laptop_log, not_ready), 20., 'Expected readiness to wait for a pose')
+        assert not log_has(laptop_log, 'Navigation ready')
         assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
         duplicate = launch('navigation', directory / 'duplicate.log', env, *common, 'rviz:=false')
         assert duplicate.wait(10.) != 0
@@ -297,7 +317,8 @@ def run(args):
               flush=True)
         Path(env['AMR_MOCK_START_POSE']).touch()
         ready_marker = ('Final STOP and stationary feedback verified on the Pi.'
-                        if args.stationary_only else 'Navigation ready.')
+                        if args.stationary_only and legacy else 'Stationary-only bringup'
+                        if args.stationary_only else 'Navigation ready')
         wait_for(lambda: log_has(laptop_log, ready_marker), 35., 'Automatic readiness failed')
         assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
         if args.stationary_only or args.startup_only:
@@ -310,10 +331,11 @@ def run(args):
             return
         # One bridge remains open through readiness and serving multiple Goals.
         assert not log_has(robot_log, 'Final STOP and stationary feedback verified')
-        guard_match = re.search(r'\[navigation_guard-\d+\]: process started with pid \[(\d+)\]',
-                                laptop_log.read_text())
-        assert guard_match
-        guard_pid = int(guard_match.group(1))
+        gate = 'navigation_guard' if legacy else 'navigation_velocity'
+        match = re.search(rf'\[{gate}-\d+\]: process started with pid \[(\d+)\]',
+                          laptop_log.read_text())
+        assert match
+        gate_pid = int(match.group(1))
 
         if args.scenario != 'idle-lidar-loss':
             import rclpy
@@ -354,7 +376,87 @@ def run(args):
         def assert_ready():
             assert robot.poll() is None and laptop.poll() is None
 
-        if args.scenario == 'multi':
+        if args.scenario == 'recovery':
+            from rclpy.qos import qos_profile_action_status_default
+            from std_msgs.msg import String
+
+            readiness = {}
+            def status(message):
+                readiness.update(json.loads(message.data))
+            goal_node.create_subscription(String, '/amr/navigation_state', status,
+                                          qos_profile_action_status_default)
+
+            def observed(predicate, seconds=10.):
+                until = time.monotonic() + seconds
+                while time.monotonic() < until and not predicate():
+                    rclpy.spin_once(goal_node, timeout_sec=.05)
+                assert predicate(), dict(readiness)
+
+            def new_motion(x):
+                count = uart.commands['V']
+                handle = send_goal(x)
+                assert handle.accepted
+                wait_for(lambda: uart.commands['V'] > count, 10., 'New Goal produced no UART motion')
+                return handle
+
+            def retire(handle):
+                response(handle.cancel_goal_async(), 3.)
+                result(handle, GoalStatus.STATUS_CANCELED)
+                verified_stop()
+                observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
+
+            observed(lambda: readiness.get('ready'))
+            old = new_motion(1.15)
+            replacement = send_goal(.55)
+            assert replacement.accepted
+            result(replacement, GoalStatus.STATUS_SUCCEEDED)
+            assert response(old.get_result_async(), 3.).status in (
+                GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
+            verified_stop()
+            print('PASS native preemption during motion', flush=True)
+            retire(new_motion(1.15))
+            print('PASS explicit cancel and new Goal intake', flush=True)
+
+            scan_pause = Path(env['AMR_MOCK_PAUSE_SCAN'])
+            invalid_odom = Path(env['AMR_MOCK_INVALID_ODOM'])
+            amcl = int(re.search(r'\[amcl-\d+\]: process started with pid \[(\d+)\]',
+                                 laptop_log.read_text()).group(1))
+            for case in ('scan transient >500 ms', 'scan gap >3 s', 'one invalid odometry',
+                         'temporary map TF loss', 'command source loss'):
+                target = -1.15 if case == 'one invalid odometry' else 1.15
+                goal = new_motion(target)
+                pending = goal.get_result_async()
+                pause_pid = None
+                if case.startswith('scan'):
+                    scan_pause.touch()
+                elif case == 'one invalid odometry':
+                    invalid_odom.touch()
+                    wait_for(lambda: not invalid_odom.exists(), 2., 'Invalid odometry was not injected')
+                else:
+                    pause_pid = amcl if case.startswith('temporary') else gate_pid
+                    os.kill(pause_pid, signal.SIGSTOP)
+                try:
+                    if case != 'command source loss':
+                        observed(lambda: readiness.get('ready') is False, 6.)
+                    verified_stop()
+                    count = uart.commands['V']
+                    if case == 'scan gap >3 s':
+                        time.sleep(3.2)
+                    if case == 'command source loss':
+                        time.sleep(.50)
+                        assert time.monotonic_ns() - readiness['sent_monotonic_ns'] > 400_000_000
+                    assert uart.commands['V'] == count
+                finally:
+                    scan_pause.unlink(missing_ok=True)
+                    if pause_pid:
+                        os.kill(pause_pid, signal.SIGCONT)
+                assert response(pending, 8.).status in (GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
+                observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
+                assert uart.commands['V'] == count
+                retire(new_motion(target))
+                assert_ready()
+                print(f'PASS {case}: STOP, no replay, new Goal moves in same bringup', flush=True)
+        elif args.scenario == 'multi':
             if args.rviz:
                 rviz_pid = re.search(r'\[rviz2-\d+\]: process started with pid \[(\d+)\]',
                                      laptop_log.read_text()).group(1)
@@ -439,13 +541,20 @@ def run(args):
             count = uart.commands['V']
             time.sleep(1.)
             assert uart.commands['V'] == count
-            for operation in ('cancel', 'stop', 'disconnect'):
+            for operation in ('cancel', 'stop', 'disconnect', 'cancel'):
                 web_process = web_task(operation)
                 assert web_process.wait(25.) == 0
                 verified_stop()
             assert_ready()
             print('PASS Web-exclusive source, native route, backend SIGKILL and disconnect STOP',
                   flush=True)
+        elif args.scenario == 'curve':
+            result(send_goal(.85, .45), GoalStatus.STATUS_SUCCEEDED, 55.)
+            verified_stop()
+            assert any(left > 5. and right > 5. and abs(left - right) > .2
+                       for left, right in uart.velocities)
+            assert not log_has(robot_log, 'LOW_SPEED_INHIBITED')
+            print('PASS curved route with feasible asymmetric wheel speeds', flush=True)
         elif args.scenario == 'through':
             through = ActionClient(goal_node, NavigateThroughPoses, '/navigate_through_poses')
             assert through.wait_for_server(5.)
@@ -558,7 +667,7 @@ def run(args):
             if args.scenario == 'lidar-loss':
                 Path(env['AMR_MOCK_PAUSE_SCAN']).touch()
             else:
-                children = Path(f'/proc/{guard_pid}/task/{guard_pid}/children')
+                children = Path(f'/proc/{gate_pid}/task/{gate_pid}/children')
                 kind = b'amr_bringup_pi\x00connect' if args.scenario == 'transport-loss' else None
                 child_pid, = [int(pid) for pid in children.read_text().split()
                               if (kind and kind in Path(f'/proc/{pid}/cmdline').read_bytes()
@@ -629,8 +738,8 @@ if __name__ == '__main__':
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
-                                     'idle-lidar-loss', 'long', 'idle', 'through', 'replan',
-                                     'lifecycle-inactive', 'web',
+                                     'idle-lidar-loss', 'long', 'idle', 'through', 'curve', 'replan',
+                                     'lifecycle-inactive', 'web', 'recovery',
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),

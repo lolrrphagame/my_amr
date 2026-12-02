@@ -31,7 +31,7 @@ NAV_NODES = ('map_server', 'amcl', 'controller_server', 'smoother_server', 'plan
 class PublicHealth:
     def __init__(self, mode, amcl_params, control_dir, *, handle_signals=True):
         sys.path.insert(0, str(control_dir))
-        from tools.amr_nav2_source import FeedbackWindow, is_web_goal, web_goal_owned
+        from amr_navigation_link import FeedbackWindow, is_web_goal, web_goal_owned
         from action_msgs.msg import GoalStatus, GoalStatusArray
         from action_msgs.srv import CancelGoal
         from nav2_msgs.srv import ManageLifecycleNodes

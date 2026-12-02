@@ -86,7 +86,7 @@ def serial_path(value):
     return path
 
 
-def configuration(path, mode, role, overrides=None):
+def configuration(path, mode, role, overrides=None, *, native=False):
     if mode not in MODES:
         raise ValueError(f'Invalid operating mode {mode}')
     settings = yaml_mapping(DEFAULT_CONFIG)
@@ -98,7 +98,7 @@ def configuration(path, mode, role, overrides=None):
         if not value.isdecimal() or not 0 <= int(value) <= 232:
             raise ValueError(f'{key} must be an integer from 0 through 232')
         settings[key] = int(value)
-    if settings['public_domain'] == settings['private_domain']:
+    if not native and settings['public_domain'] == settings['private_domain']:
         raise ValueError('Public and private ROS domains must differ')
     for key in ('pi', 'laptop'):
         settings[key] = str(ipaddress.IPv4Address(settings[key]))
@@ -107,8 +107,13 @@ def configuration(path, mode, role, overrides=None):
     if role in ('pi', 'laptop'):
         control = settings.get('control_dir', settings[role + '_control'])
         directory = Path(control).expanduser().resolve()
-        for item in (('amr_ros2_bridge_v3_3.py', 'tools/amr_cmd_vel_adapter.py') if role == 'pi'
-                     else ('amr_odom_from_joints.py',)):
+        if role == 'pi':
+            files = ('amr_navigation_bridge.py',) if native else (
+                'amr_ros2_bridge_v3_3.py', 'tools/amr_cmd_vel_adapter.py')
+        else:
+            files = ('amr_odom_from_joints.py', 'amr_navigation_velocity.py') if native else (
+                'amr_odom_from_joints.py',)
+        for item in files:
             file_path(directory / item)
         settings['control_dir'] = directory
     if role == 'pi':
@@ -118,7 +123,7 @@ def configuration(path, mode, role, overrides=None):
             raise ValueError('LiDAR and ESP32 must use different serial devices')
         settings['lidar_baud'] = int(settings['lidar_baud'])
         settings['session_seconds'] = float(settings['session_seconds'])
-        if settings['lidar_baud'] <= 0 or not 1 <= settings['session_seconds'] <= 120:
+        if settings['lidar_baud'] <= 0 or (not native and not 1 <= settings['session_seconds'] <= 120):
             raise ValueError('Invalid LiDAR baud rate or session duration (1 to 120 seconds)')
     if role == 'laptop':
         if mode == 'navigation':

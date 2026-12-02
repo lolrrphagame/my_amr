@@ -1,0 +1,5 @@
+<library path="my_amr_drive_panel">
+  <class name="my_amr/Drive readiness" type="my_amr::DrivePanel" base_class_type="rviz_common::Panel">
+    <description>Live motor readiness and active control interface for the AMR.</description>
+  </class>
+</library>

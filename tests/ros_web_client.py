@@ -1,12 +1,71 @@
 """Run the real Dashboard action client in an isolated bringup mock."""
+import os
+from pathlib import Path
 import sys
+import tempfile
 import time
 
 from app.ros_control import BrowserOwner
 from app.ros_monitor import RosMonitor
 
 
+def websocket_task(mode):
+    from fastapi.testclient import TestClient
+    from app.accounts import AccountStore
+    from app.security import password_hash
+
+    with tempfile.TemporaryDirectory(prefix='amr-web-accounts-') as directory:
+        accounts = AccountStore(Path(directory) / 'accounts.json')
+        accounts.create('test-operator', 'operator', password_hash('isolated-test-password'))
+        os.environ.update(PBL4_ROBOT_MODE='ros2', APP_MODE='lan',
+                          ALLOWED_HOSTS='robot.test', ALLOWED_ORIGINS='https://robot.test',
+                          ACCOUNT_STORE_PATH=str(accounts.path))
+        from app.main import app
+
+        headers = {'origin': 'https://robot.test'}
+        with TestClient(app, base_url='https://robot.test') as client:
+            response = client.post('/api/auth/login', headers=headers, json={
+                'username': 'test-operator', 'password': 'isolated-test-password',
+            })
+            assert response.is_success, response.text
+            csrf = client.get('/api/auth/session').json()['csrf']
+            with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
+                for _ in range(100):
+                    sample = socket.receive_json()
+                    if (sample.get('ready') and sample.get('web_control')
+                            and sample.get('drive', {}).get('stop_verified')):
+                        break
+                else:
+                    raise RuntimeError('WebSocket never reached verified READY')
+                socket.send_json({'type': 'navigate', 'csrf': csrf,
+                                  'pose': dict(x=1.55, y=0., yaw=0.)})
+                for _ in range(80):
+                    sample = socket.receive_json()
+                    assert 'error' not in sample, sample
+                    if sample.get('drive', {}).get('state') == 'RUNNING':
+                        break
+                    socket.send_json({'type': 'keepalive', 'csrf': csrf})
+                else:
+                    raise RuntimeError('Authenticated WebSocket Goal did not move')
+                if mode == 'kill':
+                    while True:
+                        socket.receive_json()
+                        socket.send_json({'type': 'keepalive', 'csrf': csrf})
+            deadline = time.monotonic() + 8.
+            while time.monotonic() < deadline:
+                snapshot = app.state.ros.snapshot()
+                if snapshot.get('web_result') == 'canceled' and snapshot.get('drive', {}).get('stop_verified'):
+                    print('PASS authenticated WebSocket disconnect canceled and verified STOP', flush=True)
+                    return
+                time.sleep(.05)
+            raise RuntimeError(f'WebSocket disconnect did not retire: {app.state.ros.snapshot()}')
+
+
 def main():
+    mode = sys.argv[1]
+    if mode in ('kill', 'disconnect'):
+        websocket_task(mode)
+        return
     monitor = RosMonitor()
     owner = BrowserOwner()
 
@@ -24,7 +83,6 @@ def main():
         wait_for(lambda: monitor.map() and monitor.snapshot().get('web_control')
                  and monitor.snapshot().get('ready')
                  and monitor.snapshot().get('drive', {}).get('stop_verified'), 20.)
-        mode = sys.argv[1]
         control = monitor.control
         if mode == 'route':
             try:
@@ -45,18 +103,12 @@ def main():
         else:
             control.submit('navigate', {'pose': dict(x=1.55, y=0., yaw=0.)}, owner).result(2.)
             print('Web Goal submitted', flush=True)
-            if mode in ('disconnect', 'cancel', 'stop'):
-                time.sleep(.8)
-                if mode == 'disconnect':
-                    owner.closed = True
-                else:
-                    owner.deadline = time.monotonic() + 1.
-                    control.submit(mode, {}, owner).result(2.)
-                wait_for(lambda: not control.owner and control.last_result, 12.)
-                assert control.last_result == 'canceled', control.last_result
-                print(f'PASS Web {mode} canceled native action', flush=True)
-            else:
-                wait_for(lambda: False, 50.)
+            time.sleep(.8)
+            owner.deadline = time.monotonic() + 1.
+            control.submit(mode, {}, owner).result(2.)
+            wait_for(lambda: not control.owner and control.last_result, 12.)
+            assert control.last_result == 'canceled', control.last_result
+            print(f'PASS Web {mode} canceled native action', flush=True)
     finally:
         monitor.close()
 

@@ -1,16 +1,20 @@
 ## Physical AMR bringup
 
-See [Quick Start](QUICK_START.md) for ROS 2 Humble startup and activation. The
-[Master navigation and acceptance report](docs/MASTER_ACCEPTANCE.md) covers sequential
-Nav2 Goals and rollback for both repositories. The [Phase 6F.1 audit](docs/PHASE_6F1.md)
-documents the original split-domain architecture, and
-[troubleshooting](docs/TROUBLESHOOTING.md) lists component logs.
+The [Quick Start](QUICK_START.md) runs ROS 2 Humble on the Pi at
+`192.168.1.11` and the Laptop at `192.168.1.9`. The
+[master acceptance report](docs/MASTER_ACCEPTANCE.md) records the control
+path, regression results, physical test limits and rollback.
 
-On the Laptop, the physical configuration uses the Humble RPP plugin
-with wheel-feasibility projection and collision recheck. The Pi build
-uses `-DAMR_BUILD_NAV_CONTROLLER=OFF` because the controller runs on the
-Laptop. Normal launch keeps RViz ownership. See the quick start for the
-Web control acceptance gate and exclusive Web launch argument.
+Nav2 uses NavFn and the Feasible RPP plugin on the Laptop. A local velocity
+node gates the controller's output on live feedback and the selected human
+interface. The Pi checks the DDS writer, command stamps and deadman before
+sending UART commands to the ESP32. Both hosts and the optional Web
+Dashboard share domain 42. The Pi build uses
+`-DAMR_BUILD_NAV_CONTROLLER=OFF`.
+
+Use **AMR Drive** in RViz to check motion readiness. Web control uses the
+same native actions with a live browser lease. Mapping and commissioning
+retain their original separate launch modes.
 
 ## Robot Package Template
 

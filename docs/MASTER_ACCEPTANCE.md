@@ -1,5 +1,144 @@
 # PBL4 master acceptance
 
+## Single-domain Navigation on ROS 2 Humble
+
+| | Laptop | Pi4 |
+| --- | --- | --- |
+| Previous | Navigation Guard, SSH control connection, Nav2 source and a clock helper | Pi Authority, SSH connector, private DDS Adapter, Motor Bridge and a joint telemetry worker |
+| Current | One Navigation velocity node next to native Nav2 servers | One Motor Bridge with UART, command deadman, encoder telemetry and STOP verification |
+
+Wheel odometry and the robot state publisher stay on the Laptop. The LiDAR
+stays on the Pi. RViz and the Web Dashboard submit native Humble actions.
+The Controller Server publishes Twist to `/amr/nav2_cmd_vel`. The Laptop
+velocity node forwards short-lived TwistStamped messages on
+`/amr/cmd_vel` over DDS domain 42 to the Pi. The Pi
+checks the exact DDS endpoint, original controller stamp, feedback deadline
+and current Bridge epoch before UART motion. A transport loss rotates the
+epoch, verifies STOP and requires a fresh neutral sample. The Laptop then
+requires the old native tasks to retire before admitting a new one. The
+native lifecycle manager handles each node. The velocity node observes
+lifecycle transitions and seeds its initial state at discovery.
+
+The remaining velocity node is needed for scan/odometry/TF freshness and
+to revoke a native Web action when its browser lease disappears. The
+Bridge retains the 230 ms command deadman, UART startup handshake, STOP
+on shutdown, prior RPM and velocity limits, and stationary encoder
+verification. Firmware watchdog, stall protection and PI remain in
+ESP32, with an independent physical E-stop. Feasible RPP still projects
+the actual Twist for collisions. Both active Obstacle Layers expect a
+scan observation within 0.50 s. In Humble this is a period measured since a
+cloud was last buffered after the TF filter. The local gate separately
+checks the original sensor stamps and a live transform chain because a
+recently buffered observation can carry old sensor data.
+
+The command path assumes a trusted LAN and synchronized host clocks.
+DDS graph discovery and the exact sample writer GID distinguish ordinary
+wrong writers and concurrent publishers. This network does not use DDS
+Security identities. The Web lease is local to the Laptop user and allows
+only one selected interface to drive. The Pi can stay running when
+switching the Laptop launch between RViz and Web.
+
+The approach follows the direct velocity path in Articulated Robotics
+and uses the running Humble interfaces. References are
+[Articulated Robotics Navigation with Nav2](https://articulatedrobotics.xyz/tutorials/mobile-robot/applications/nav2/),
+[Articubot launch](https://github.com/joshnewans/articubot_one/blob/main/launch/launch_robot.launch.py),
+[Humble observation buffer](https://github.com/ros-navigation/navigation2/blob/humble/nav2_costmap_2d/src/observation_buffer.cpp)
+and [Humble controller](https://github.com/ros-navigation/navigation2/blob/humble/nav2_controller/src/controller_server.cpp).
+
+## 2 December 2026 incident
+
+- At 23:06:57.396 +07 the Guard marked odometry invalid at 21.3 ms.
+  The old validator checked the frame pair, finite position, quaternion
+  norm and whether the timestamp was already in the future at callback.
+  The contemporaneous logs do not contain the message or rejection reason.
+  Wheel odometry normally emitted `odom`/ `base_link` with a normalized
+  quaternion. The first logged encoder sample gap/rebaseline came at
+  23:07:11.119, after the lock. A future stamp at callback or malformed
+  sample cannot be resolved from the archived logs. The new gate records
+  these cases separately. During today's later soak, odometry had a median
+  apparent age of −1.46 ms because the Pi timestamp leads the Laptop by
+  a few milliseconds. That reproduces the old strict timestamp check's
+  rejection condition independently. The new gate allows the existing
+  ±20 ms inter-host clock budget and subtracts it from each freshness
+  deadline.
+- At 23:07:07.397 the Guard exhausted its recovery window and closed the
+  command path. Pi bridge logs report cancellation/shutdown and verified
+  final STOP, followed by the passive read-only bridge. At 23:08:37.243
+  and 23:08:42.663 controller lookups requested odometry TF 1.605 s and
+  7.065 s ahead of the last common transform. These errors occurred after
+  teardown. RViz had already recorded smaller TF gaps before teardown.
+  The later Progress Checker failures, by themselves, do not identify a
+  wheel RPM fault.
+- The previously recorded scan took 797.5 ms on the Pi before inter-host
+  DDS. USB adapter `cp210x`, driver SDK 2.0.0, firmware 1.29 and
+  Sensitivity mode at nominal 10 Hz were observed. The precise cause of
+  the LiDAR acquisition outlier remains unresolved. Transform tolerances
+  and motion limits use the operating baseline.
+
+## Verification and rollout
+
+Use the [quick start](../QUICK_START.md) for exact start commands. The
+deployed Pi source, control directory and build are separate from the
+previous overlay.
+
+- Humble with mock UART and synthetic scans verified ten sequential Goals,
+  preemption, an ordinary abort then a subsequent successful Goal,
+  explicit cancel, three FollowWaypoints, NavigateThroughPoses, a curved
+  route with asymmetric wheel speeds, and detouring around a new obstacle.
+  One Goal ran 136.4 s. A new Goal succeeded after 305 s idle.
+- A scan gap just over the freshness limit, a scan gap over 3 s, one
+  malformed odometry quaternion, interrupted AMCL TF and a stopped
+  velocity process each yielded measured STOP. The old action retired
+  without replay. A new Goal reached the mock UART in the same bringup.
+  A source pause exercised the transport deadman while the Pi bridge
+  stayed up. A physical Wi-Fi outage remains untested.
+- The Pi booted with the new address in software stationary-only mode.
+  Motor-power isolation and loaded motion were not independently
+  verified. LiDAR, odometry, AMCL and the TF chain were recorded for
+  585 s while the motor bridge held STOP. The AMCL seed was
+  (−0.825 m, −1.116 m, −0.059 rad), based on the earlier on-site pose.
+  AMCL reported (−0.782 m, −1.081 m, −0.054 rad) at its first update.
+  The scan interval was 123.2 ms at p50 and odometry was 60.0 ms at p50.
+  Laptop scan DDS delivery was 0.47 ms at p50 and 245.29 ms at maximum.
+  Odometry age reached 304.49 ms on the Laptop. The controlled 4 s LiDAR
+  process pause produced a 10.14 s interval between scan stamps including
+  driver recovery. Both costmaps reported stale observations and scans
+  and AMCL TF resumed afterwards. The first soak received a second
+  SIGINT during final UART verification. The updated shutdown handler
+  completes the bounded STOP despite repeated signals. The subsequent
+  two-host smoke verified the command link, all three TF links, motor
+  unavailability in stationary mode, final STOP and both serial ports
+  released.
+- Caddy issued a leaf for `192.168.1.9`. HTTPS returned 200 with SAN IP
+  verification and the original CA. The existing account store remains
+  in use. The mock exercised route, initial pose, Stop, Cancel, backend
+  death and browser disconnect. Manual Control remains simulation-only.
+- The ESP32 bridge/firmware protocol suite passed 128 tests. The AMR
+  launch suite passed 20 tests. The Dashboard backend passed 302 tests
+  with one environment-dependent skip and the two browser monitoring
+  tests passed. The Laptop build, Pi build and Dashboard frontend build
+  succeeded. The ESP32 firmware did not change.
+- Local non-motion logs are under `~/amr_debug/native-navigation/`.
+  The initial Pi soak logs are in
+  `~/.ros/amr-bringup/pi/20261202-162709-2313/`.
+
+## Rollback from single-domain Navigation
+
+Local bundles and the private configuration snapshot are under
+`~/pbl4-backups/architecture-20261202-232131/`. Source baselines are
+`f3477fc` for my_amr, `fb6887a` for ESP32_AMR and `9b730c3` for the
+Dashboard. The Pi backup is `~/amr-backups/pre-native-navigation.tar.gz`.
+Stop both launches and verify STOP. For an immediate architecture
+fallback, source the original Pi overlay
+`~/robot_ws/install-phase6f1/setup.bash` and run its robot bringup with
+`pi:=192.168.1.11 laptop:=192.168.1.9`. Use `legacy_navigation:=true`
+on the current Laptop Navigation launch to match that overlay. For a
+source rollback, check out the baseline revisions in clean worktrees and
+rebuild. The new HTTPS address can be kept with the previous Dashboard
+revision. The private snapshot retains the original LAN settings and CA.
+
+## Historical acceptance before single-domain Navigation
+
 ## Deployed navigation
 
 Laptop RViz sends native Humble Nav2 actions. The controller is the sole

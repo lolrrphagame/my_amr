@@ -200,6 +200,7 @@ local_costmap:
         observation_sources: scan
         scan:
           topic: /scan
+          expected_update_rate: 0.50
           data_type: LaserScan
           clearing: true
           marking: true
@@ -229,6 +230,7 @@ global_costmap:
         observation_sources: scan
         scan:
           topic: /scan
+          expected_update_rate: 0.50
           data_type: LaserScan
           clearing: true
           marking: true

@@ -35,7 +35,7 @@ from launch_ros.actions import Node
 
 from .settings import (
     MODES, NAV_ARGUMENTS, PUBLIC_ARGUMENTS, ROBOT_ARGUMENTS, SHARE, configuration, default_profile,
-    file_path, lock_launch, log_directory, ros_environment,
+    file_path, lock_launch, log_directory, ros_environment, yaml_mapping,
 )
 
 
@@ -62,7 +62,7 @@ def critical_exit(event, context):
     return [EmitEvent(event=Shutdown(reason=reason))]
 
 
-def pi_actions(settings, mode, legacy, logs):
+def pi_actions(settings, mode, legacy, logs, *, native, stationary):
     # Catch manually started drivers before opening either device. The bridge
     # also claims the UART exclusively while it runs.
     fuser = shutil.which('fuser')
@@ -72,13 +72,23 @@ def pi_actions(settings, mode, legacy, logs):
             result = subprocess.run([fuser, '--', port], capture_output=True, check=False)
             if result.returncode == 0:
                 raise ValueError(f'Serial device already open: {port}. Stop the previous owner.')
-    private = mode == 'navigation' or not legacy
     params = {
         'serial_port': str(settings['lidar_port']), 'serial_baudrate': settings['lidar_baud'],
-        'frame_id': 'laser_frame', 'angle_compensate': True,
+        'frame_id': 'laser_frame', 'angle_compensate': True, 'use_sim_time': False,
     }
     if settings['lidar_scan_mode']:
         params['scan_mode'] = str(settings['lidar_scan_mode'])
+    lidar = Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar_node',
+                 output='full', parameters=[params])
+    if native:
+        command = [sys.executable, '-Bu', str(settings['control_dir'] / 'amr_navigation_bridge.py'),
+                   '--port', str(settings['serial_port']), '--library', velocity_library()]
+        if stationary:
+            command.append('--stationary-only')
+        return [lidar, ExecuteProcess(cmd=command, name='motor_bridge',
+                                      output='full', sigterm_timeout='8')]
+
+    private = mode == 'navigation' or not legacy
     authority_args = [
         '--mode', mode, '--parent', str(os.getpid()), '--port', str(settings['serial_port']),
         '--control-dir', str(settings['control_dir']), '--laptop', settings['laptop'],
@@ -88,13 +98,16 @@ def pi_actions(settings, mode, legacy, logs):
         authority_args.append('--legacy-teleop')
 
     return [
-        Node(package='rplidar_ros', executable='rplidar_composition', name='rplidar_node',
-             output='full', parameters=[params]),
+        lidar,
         ExecuteProcess(
             cmd=[executable('amr_bringup_pi'), 'serve', *authority_args],
             additional_env=ros_environment(settings, private=private),
             name='pi_authority', output='full', sigterm_timeout='8'),
     ]
+
+
+def velocity_library():
+    return str(Path(get_package_prefix('my_amr')) / 'lib/libamr_take_velocity.so')
 
 
 def laptop_actions(settings, mode, rviz_file):
@@ -144,6 +157,11 @@ def launch_description(role, default_mode):
     declarations.extend(DeclareLaunchArgument(key, default_value='',
                                               description='Override the bringup YAML for ' + key)
                         for key in overrides)
+    if role in ('pi', 'laptop'):
+        declarations.extend([
+            DeclareLaunchArgument('legacy_navigation', default_value='false', choices=['true', 'false']),
+            DeclareLaunchArgument('stationary_only', default_value='false', choices=['true', 'false']),
+        ])
     if role == 'pi':
         declarations.append(DeclareLaunchArgument('legacy_teleop', default_value='false',
                                                   choices=['true', 'false']))
@@ -152,8 +170,6 @@ def launch_description(role, default_mode):
             DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
             DeclareLaunchArgument('rviz_config', default_value=''),
             DeclareLaunchArgument('web_control', default_value='false', choices=['true', 'false']),
-            DeclareLaunchArgument('stationary_only', default_value='false',
-                                  choices=['true', 'false']),
         ])
 
     def start(context):
@@ -162,7 +178,10 @@ def launch_description(role, default_mode):
 
         mode = argument('mode')
         values = {key: argument(key) for key in overrides}
-        settings = configuration(argument('config'), mode, role, values)
+        native = (role in ('pi', 'laptop') and mode == 'navigation'
+                  and argument('legacy_navigation') == 'false')
+        stationary = role in ('pi', 'laptop') and argument('stationary_only') == 'true'
+        settings = configuration(argument('config'), mode, role, values, native=native)
         legacy = role == 'pi' and argument('legacy_teleop') == 'true'
         if mode == 'navigation' and legacy:
             raise ValueError('legacy_teleop is available in mapping and teleop modes only')
@@ -188,20 +207,33 @@ def launch_description(role, default_mode):
         actions.append(RegisterEventHandler(OnProcessExit(on_exit=critical_exit)))
         actions.append(LogInfo(msg=f'{mode} {role}. See {logs} and the ROS launch log directory.'))
         if role == 'pi':
-            actions.extend(pi_actions(settings, mode, legacy, logs))
+            actions.extend(pi_actions(settings, mode, legacy, logs, native=native, stationary=stationary))
         else:
             if role == 'laptop':
                 rviz_config = (argument('rviz_config') or settings.get('rviz_config', 'default')
                                if argument('rviz') == 'true' else None)
                 actions.extend(laptop_actions(settings, mode, rviz_config))
                 if mode == 'navigation':
-                    cmd = [executable('activate'), '--automatic']
-                    if argument('stationary_only') == 'true':
-                        cmd.append('--stationary-only')
-                    env = {'AMR_WEB_CONTROL': '1' if argument('web_control') == 'true' else '0'}
-                    actions.append(ExecuteProcess(cmd=cmd, additional_env=env,
-                                                  name='navigation_guard', output='full',
-                                                  sigterm_timeout='8'))
+                    web = argument('web_control') == 'true'
+                    if native:
+                        amcl = yaml_mapping(settings['amcl_params'])['amcl']['ros__parameters']
+                        cmd = [sys.executable, '-Bu',
+                               str(settings['control_dir'] / 'amr_navigation_velocity.py'),
+                               '--library', velocity_library(),
+                               '--amcl-tolerance', str(amcl['transform_tolerance'])]
+                        if web:
+                            cmd.append('--web-control')
+                        if stationary:
+                            cmd.append('--stationary-only')
+                        actions.append(ExecuteProcess(cmd=cmd, name='navigation_velocity', output='full'))
+                    else:
+                        cmd = [executable('activate'), '--automatic']
+                        if stationary:
+                            cmd.append('--stationary-only')
+                        env = {'AMR_WEB_CONTROL': '1' if web else '0'}
+                        actions.append(ExecuteProcess(cmd=cmd, additional_env=env,
+                                                      name='navigation_guard', output='full',
+                                                      sigterm_timeout='8'))
                     return [GroupAction(actions=actions)]
             control = Path(settings.get('control_dir', settings['laptop_control'])).expanduser()
             actions.append(ExecuteProcess(
