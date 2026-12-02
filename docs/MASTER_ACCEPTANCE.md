@@ -1,5 +1,71 @@
 # PBL4 master acceptance
 
+## Waypoint hold on a transient LiDAR delay
+
+The field log on 2 December 2026 at 23:58:22 +07 reported a structurally
+valid scan at 504.3 ms age and 121.8 ms between scan callbacks. The
+velocity gate immediately requested cancellation and Nav2 accepted
+requests for the pose, path and waypoint actions. The age is measured
+from the LiDAR header. The callback interval measures the two recent
+arrivals and gives no breakdown of scan acquisition, DDS delivery,
+executor queue and the quiet time since the last callback. The
+original incident log did not record those components. The velocity
+gate now logs them separately on a stale scan.
+
+The motion cutoff remains 500 ms at the Laptop, with the existing
+command and clock budgets on the Pi. An eligible LiDAR-only delay
+sends zero immediately and retains the same native task for up to one
+second. The budget covers one fresh scan, a local costmap update and
+the existing UART stationary verification. While held, a new scan
+must arrive with valid odometry and TF, the same task and authority
+must remain active, and the Pi must confirm stationary STOP. The
+existing local costmap publishes its footprint after an update.
+Only a newly generated Controller command after that update can
+resume a retained task. The stock Controller also tests
+`isCurrent()` before computing its output. Persistent loss, invalid
+data, action cancellation, link expiry and E-stop retire the task.
+The command link deadman and epoch revocation still apply. Following
+a hard stop, the gate requests native cancellation and keeps motion
+inhibited until the previous actions have retired. In combined
+hard-fault trials, some Humble Waypoint Follower cancellations held
+the action for over eight seconds after UART STOP. The independent
+fault trials completed native cancellation without replay.
+
+The Pi must observe the independent E-stop's auxiliary contact to
+permit automatic resume. The optional `estop_gpio` input is active
+high when healthy. A transition, open contact or read failure
+latches the Bridge until restart. On the deployed robot the input
+is currently unconfigured and automatic resume is therefore
+disabled. The physical contact was emulated only in mock tests.
+The Pi was operated in software stationary-only mode and no motor
+power was enabled for verification.
+
+Read [Quick Start](../QUICK_START.md#terminal-1--raspberry-pi-4)
+for launch options. The existing costmap and Feasible RPP settings
+are used unchanged. References are
+[Articulated Robotics Navigation with Nav2](https://articulatedrobotics.xyz/tutorials/mobile-robot/applications/nav2/),
+[Humble observation freshness](https://github.com/ros-navigation/navigation2/blob/humble/nav2_costmap_2d/src/observation_buffer.cpp),
+[Humble costmap update](https://github.com/ros-navigation/navigation2/blob/humble/nav2_costmap_2d/src/costmap_2d_ros.cpp)
+and [Humble Controller](https://github.com/ros-navigation/navigation2/blob/humble/nav2_controller/src/controller_server.cpp).
+
+Verification used a Humble full-stack mock with a PTY ESP32. Three
+scans were injected at 504.3 ms acquisition-to-publication age in one
+native FollowWaypoints action. All three waypoints succeeded.
+Cancel during hold, sustained loss, loss of the command stream and
+E-stop prevented replay. An authenticated WebSocket STOP during
+hold verified STOP and a subsequent new route. A two-second block of
+DDS packets on the Pi Wi-Fi interface invalidated the old command
+epoch. The read-only UART Bridge recovered its DDS link, retained
+verified stationary STOP and verified STOP again on shutdown. The
+Pi LiDAR did not start streaming during the new hardware tests. The
+driver first timed out and then returned `80008002` starting the scan
+mode on retry. Fresh physical scan timing and loaded-motion resume
+remain unverified. The Laptop, Pi and Dashboard frontend were
+rebuilt. The ESP32 bridge/protocol suite passed 129 tests and
+15 targeted Dashboard backend tests passed. The Pi backup before this change is
+`~/amr-backups/pre-waypoint-scan-hold.tar.gz`. The prior revisions
+are my_amr `90ed8ef` and ESP32_AMR `4aeae81`.
+
 ## Single-domain Navigation on ROS 2 Humble
 
 | | Laptop | Pi4 |

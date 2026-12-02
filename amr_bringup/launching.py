@@ -85,6 +85,8 @@ def pi_actions(settings, mode, legacy, logs, *, native, stationary):
                    '--port', str(settings['serial_port']), '--library', velocity_library()]
         if stationary:
             command.append('--stationary-only')
+        if settings.get('estop_gpio'):
+            command.extend(['--estop-gpio', str(settings['estop_gpio'])])
         return [lidar, ExecuteProcess(cmd=command, name='motor_bridge',
                                       output='full', sigterm_timeout='8')]
 

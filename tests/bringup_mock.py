@@ -42,6 +42,8 @@ import tty
 
 import yaml
 
+WAYPOINT_SCENARIOS = ('waypoint-scan', 'waypoint-loss', 'waypoint-link', 'waypoint-estop')
+
 
 def fake_lidar():
     import rclpy
@@ -56,6 +58,7 @@ def fake_lidar():
     initial = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
     room_end = float(os.environ["AMR_MOCK_ROOM_END"])
     obstacle = Path(os.environ["AMR_MOCK_OBSTACLE"])
+    stale_file = Path(os.environ['AMR_MOCK_STALE_SCAN'])
     odometry = None
     initialized = False
 
@@ -65,7 +68,8 @@ def fake_lidar():
 
     def publish():
         nonlocal initialized
-        if odometry is None or Path(os.environ['AMR_MOCK_PAUSE_SCAN']).exists():
+        stale = stale_file.exists()
+        if odometry is None or (Path(os.environ['AMR_MOCK_PAUSE_SCAN']).exists() and not stale):
             return
         pose = odometry.pose.pose
         yaw = 2 * math.atan2(pose.orientation.z, pose.orientation.w)
@@ -93,7 +97,11 @@ def fake_lidar():
                 if discriminant >= 0 and projection > 0:
                     distance = min(distance, projection - math.sqrt(discriminant))
             message.ranges.append(distance)
+        if stale:
+            message.header.stamp = rclpy.time.Time(nanoseconds=time.time_ns() - 504_300_000).to_msg()
         scan.publish(message)
+        if stale:
+            stale_file.unlink()
         if (not initialized and initial.get_subscription_count()
                 and Path(os.environ['AMR_MOCK_START_POSE']).exists()):
             start = PoseWithCovarianceStamped()
@@ -223,6 +231,7 @@ def run(args):
         env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
                    AMR_MOCK_START_POSE=str(directory / 'start-pose'),
                    AMR_MOCK_INVALID_ODOM=str(directory / 'invalid-odom'),
+                   AMR_MOCK_STALE_SCAN=str(directory / 'stale-scan'),
                    AMR_MOCK_ROOM_END=str(width * .05 - 2.05),
                    AMR_MOCK_OBSTACLE=str(directory / 'obstacle'))
         # Keep ROS domains and local activation sockets independent of live bringup.
@@ -245,8 +254,18 @@ def run(args):
                 "    return original(self, msg)\n"
                 "Publisher.publish = publish\n"
             )
+        monitored = args.scenario in (*WAYPOINT_SCENARIOS, 'web-scan')
+        if monitored:
+            test_setup += (
+                "import amr_navigation_link\n"
+                f"estop = Path({str(directory / 'estop-pressed')!r})\n"
+                "class MockEstop:\n"
+                "    def __init__(self, _): pass\n"
+                "    def healthy(self): return not estop.exists()\n"
+                "amr_navigation_link.EstopContact = MockEstop\n"
+            )
         (directory / 'sitecustomize.py').write_text(test_setup)
-        env['PYTHONPATH'] = str(directory) + ':' + env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = os.pathsep.join((str(directory), str(args.checkout), env.get('PYTHONPATH', '')))
         mock_prefix = directory / 'mock'
         resources = mock_prefix / 'share/ament_index/resource_index/packages'
         resources.mkdir(parents=True)
@@ -282,10 +301,12 @@ def run(args):
         if legacy:
             common.append('legacy_navigation:=true')
         nav_args = [f'nav2_params:={args.nav2_params}'] if args.nav2_params else []
-        if args.scenario == 'web':
+        if args.scenario in ('web', 'web-scan'):
             nav_args.append('web_control:=true')
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
         pi_args = ['stationary_only:=true'] if args.stationary_only and not legacy else []
+        if monitored:
+            pi_args.append('estop_gpio:=/dev/gpiochip0:17')  # Replaced by MockEstop in PTY tests.
         robot = launch('robot_bringup', robot_log, env, *common, *pi_args)
         laptop = launch('navigation', laptop_log, env, *common,
                         *nav_args, 'rviz:=true' if args.rviz else 'rviz:=false',
@@ -376,7 +397,7 @@ def run(args):
         def assert_ready():
             assert robot.poll() is None and laptop.poll() is None
 
-        if args.scenario == 'recovery':
+        if args.scenario in ('recovery', *WAYPOINT_SCENARIOS, 'web-scan'):
             from rclpy.qos import qos_profile_action_status_default
             from std_msgs.msg import String
 
@@ -406,6 +427,100 @@ def run(args):
                 observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
 
             observed(lambda: readiness.get('ready'))
+        if args.scenario in WAYPOINT_SCENARIOS:
+            waypoints = ActionClient(goal_node, FollowWaypoints, '/follow_waypoints')
+            assert waypoints.wait_for_server(5.)
+            scan_pause = Path(env['AMR_MOCK_PAUSE_SCAN'])
+            stale_sample = Path(env['AMR_MOCK_STALE_SCAN'])
+
+            def send_waypoints(xs):
+                route = FollowWaypoints.Goal()
+                for x in xs:
+                    pose = NavigateToPose.Goal().pose
+                    pose.header.frame_id = 'map'
+                    pose.pose.position.x = x
+                    pose.pose.orientation.w = 1.
+                    route.poses.append(pose)
+                count = uart.commands['V']
+                handle = response(waypoints.send_goal_async(route), 5.)
+                assert handle.accepted
+                wait_for(lambda: uart.commands['V'] > count, 8., 'Waypoints produced no motion')
+                return handle
+
+            def interrupt():
+                scan_pause.touch()
+                stale_sample.touch()
+                observed(lambda: (not readiness.get('ready')
+                                  and readiness.get('reason', '').startswith('LiDAR hold')), 3.)
+                verified_stop()
+                return uart.commands['V']
+
+            try:
+                if args.scenario == 'waypoint-scan':
+                    goal = send_waypoints((.55, .95, 1.30))
+                    pending = goal.get_result_async()
+                    for _ in range(3):
+                        count = interrupt()
+                        assert not pending.done()
+                        scan_pause.unlink()
+                        observed(lambda: readiness.get('ready') and uart.commands['V'] > count, 3.)
+                    outcome = response(pending, 55.)
+                    assert outcome.status == GoalStatus.STATUS_SUCCEEDED and not outcome.result.missed_waypoints
+                    verified_stop()
+                    print('PASS same FollowWaypoints completed all three points after three 504.3 ms stale scans', flush=True)
+
+                    goal = send_waypoints((.65, .25, -.20))
+                    count = interrupt()
+                    response(goal.cancel_goal_async(), 4.)
+                    scan_pause.unlink()
+                    result(goal, GoalStatus.STATUS_CANCELED)
+                    observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
+                    assert uart.commands['V'] == count
+                    print('PASS native Cancel during LiDAR hold, no motion replay after fresh scan', flush=True)
+
+                elif args.scenario == 'waypoint-loss':
+                    goal = send_waypoints((.60, .10, -.35))
+                    count = interrupt()
+                    time.sleep(1.15)
+                    assert uart.commands['V'] == count
+                    scan_pause.unlink()
+                    assert response(goal.get_result_async(), 10.).status in (
+                        GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
+                    observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
+                    assert uart.commands['V'] == count
+                    print('PASS sustained LiDAR loss retires original FollowWaypoints', flush=True)
+
+                elif args.scenario == 'waypoint-link':
+                    goal = send_waypoints((.65, .20, -.25))
+                    count = interrupt()
+                    os.kill(gate_pid, signal.SIGSTOP)
+                    try:
+                        scan_pause.unlink()
+                        time.sleep(.55)
+                        assert uart.commands['V'] == count
+                    finally:
+                        os.kill(gate_pid, signal.SIGCONT)
+                    assert response(goal.get_result_async(), 8.).status in (
+                        GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
+                    observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
+                    assert uart.commands['V'] == count
+                    print('PASS DDS command interruption during hold retires task without replay', flush=True)
+
+                else:
+                    goal = send_waypoints((.65, .20, -.25))
+                    count = interrupt()
+                    pressed = directory / 'estop-pressed'
+                    pressed.touch()
+                    observed(lambda: readiness.get('fault'), 3.)
+                    pressed.unlink()
+                    scan_pause.unlink()
+                    assert response(goal.get_result_async(), 8.).status in (
+                        GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
+                    assert uart.commands['V'] == count and not readiness.get('ready')
+                    print('PASS E-stop press/release during hold stays latched, no automatic motion', flush=True)
+            finally:
+                scan_pause.unlink(missing_ok=True)
+        elif args.scenario == 'recovery':
             old = new_motion(1.15)
             replacement = send_goal(.55)
             assert replacement.accepted
@@ -513,7 +628,7 @@ def run(args):
             print('PASS standard FollowWaypoints with three points', flush=True)
             stop(laptop)
             assert robot.poll() is None
-        elif args.scenario == 'web':
+        elif args.scenario in ('web', 'web-scan'):
             rejected = send_goal(.8)
             assert response(rejected.get_result_async(), 8.).status == GoalStatus.STATUS_CANCELED
             assert uart.commands['V'] == 0
@@ -522,32 +637,49 @@ def run(args):
             python = args.dashboard / 'backend/.venv/bin/python'
             runner = Path(__file__).with_name('ros_web_client.py')
 
+            if args.scenario == 'web-scan':
+                web_env.update({key: env[key] for key in ('AMR_MOCK_PAUSE_SCAN', 'AMR_MOCK_STALE_SCAN')})
+
             def web_task(kind):
                 with (directory / f'web-{kind}.log').open('w') as trace:
                     return subprocess.Popen([python, runner, kind], env=web_env,
                                             stdout=trace, stderr=subprocess.STDOUT)
 
-            web_process = web_task('route')
-            assert web_process.wait(60.) == 0
-            verified_stop()
-            count = uart.commands['V']
-            web_process = web_task('kill')
-            wait_for(lambda: uart.commands['V'] > count or web_process.poll() is not None,
-                     20., 'Web Goal did not reach mock UART')
-            assert web_process.poll() is None and uart.commands['V'] > count
-            web_process.kill()
-            web_process.wait(5.)
-            verified_stop()
-            count = uart.commands['V']
-            time.sleep(1.)
-            assert uart.commands['V'] == count
-            for operation in ('cancel', 'stop', 'disconnect', 'cancel'):
-                web_process = web_task(operation)
-                assert web_process.wait(25.) == 0
+            if args.scenario == 'web-scan':
+                web_process = web_task('hold-stop')
+                assert web_process.wait(40.) == 0
+                assert uart.commands['V'] > 0
                 verified_stop()
-            assert_ready()
-            print('PASS Web-exclusive source, native route, backend SIGKILL and disconnect STOP',
-                  flush=True)
+                count = uart.commands['V']
+                time.sleep(.7)
+                assert uart.commands['V'] == count
+                web_process = web_task('route')
+                assert web_process.wait(60.) == 0
+                assert uart.commands['V'] > count
+                verified_stop()
+                print('PASS Web STOP during LiDAR hold and new native Web route', flush=True)
+            else:
+                web_process = web_task('route')
+                assert web_process.wait(60.) == 0
+                verified_stop()
+                count = uart.commands['V']
+                web_process = web_task('kill')
+                wait_for(lambda: uart.commands['V'] > count or web_process.poll() is not None,
+                         20., 'Web Goal did not reach mock UART')
+                assert web_process.poll() is None and uart.commands['V'] > count
+                web_process.kill()
+                web_process.wait(5.)
+                verified_stop()
+                count = uart.commands['V']
+                time.sleep(1.)
+                assert uart.commands['V'] == count
+                for operation in ('cancel', 'stop', 'disconnect', 'cancel'):
+                    web_process = web_task(operation)
+                    assert web_process.wait(25.) == 0
+                    verified_stop()
+                assert_ready()
+                print('PASS Web-exclusive source, native route, backend SIGKILL and disconnect STOP',
+                      flush=True)
         elif args.scenario == 'curve':
             result(send_goal(.85, .45), GoalStatus.STATUS_SUCCEEDED, 55.)
             verified_stop()
@@ -739,7 +871,7 @@ if __name__ == '__main__':
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'curve', 'replan',
-                                     'lifecycle-inactive', 'web', 'recovery',
+                                     'lifecycle-inactive', 'web', 'recovery', *WAYPOINT_SCENARIOS, 'web-scan',
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),

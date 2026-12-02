@@ -30,9 +30,10 @@ source /opt/ros/humble/setup.bash && source ~/dev_ws/install/setup.bash && ros2 
 2. Wait for **RVIZ CONTROL READY** in **AMR Drive**. The **Navigation 2**
    panel shows the lifecycle status of the Nav2 servers. Send a **Nav2 Goal**
    or select **Waypoint Mode**.
-3. After an interruption, wait for **AMR Drive** to show ready and send a
-   new Goal. The velocity node cancels affected tasks through the native
-   action endpoints.
+3. During a LiDAR hold, **AMR Drive** shows Drive unavailable. If the
+   Pi has a verified E-stop input and the hold recovers safely, Nav2
+   continues its current task. Cancel or STOP ends it. For other
+   interruptions, wait for Drive ready and explicitly send a new Goal.
 4. For shutdown, press Ctrl+C on the Laptop and then on the Pi. Check the Pi
    for **Final STOP and stationary feedback verified**.
 
@@ -54,6 +55,15 @@ control, stop and relaunch Terminal 2 with `web_control:=true rviz:=false`.
 An Operator can then set the initial pose, wait for **READY** and submit a
 Goal, route or Home. Close the Web task with **Cancel** or **Request STOP**.
 The Pi bringup can stay running when switching interfaces.
+
+The brief hold can resume motion only with a monitored E-stop. If a
+verified auxiliary contact is wired to the Pi, supply
+`estop_gpio:=/dev/gpiochipN:offset` on Terminal 1 and use the Ubuntu
+Humble host's `python3-libgpiod` 1.x binding. The Bridge expects an
+active-high healthy 3.3 V signal with pull-down, and latches any
+contact transition or read failure. Verify the auxiliary contact and
+independent power cutoff with motor power isolated before enabling
+this option. Without the input, stale LiDAR continues to cancel the task.
 
 See [acceptance and rollback](docs/MASTER_ACCEPTANCE.md) for the regression
 results and the limits of the stationary hardware check.

@@ -47,6 +47,28 @@ def websocket_task(mode):
                     socket.send_json({'type': 'keepalive', 'csrf': csrf})
                 else:
                     raise RuntimeError('Authenticated WebSocket Goal did not move')
+                if mode == 'hold-stop':
+                    pause = Path(os.environ['AMR_MOCK_PAUSE_SCAN'])
+                    try:
+                        pause.touch()
+                        Path(os.environ['AMR_MOCK_STALE_SCAN']).touch()
+                        for _ in range(20):
+                            sample = socket.receive_json()
+                            if sample.get('reason', '').startswith('LiDAR hold') and not sample['ready']:
+                                break
+                            socket.send_json({'type': 'keepalive', 'csrf': csrf})
+                        else:
+                            raise RuntimeError('Dashboard did not report the LiDAR hold')
+                        socket.send_json({'type': 'stop', 'csrf': csrf})
+                        for _ in range(20):
+                            sample = socket.receive_json()
+                            if 'response' in sample:
+                                break
+                            assert 'error' not in sample, sample
+                        else:
+                            raise RuntimeError('Dashboard STOP was not acknowledged')
+                    finally:
+                        pause.unlink(missing_ok=True)
                 if mode == 'kill':
                     while True:
                         socket.receive_json()
@@ -55,7 +77,7 @@ def websocket_task(mode):
             while time.monotonic() < deadline:
                 snapshot = app.state.ros.snapshot()
                 if snapshot.get('web_result') == 'canceled' and snapshot.get('drive', {}).get('stop_verified'):
-                    print('PASS authenticated WebSocket disconnect canceled and verified STOP', flush=True)
+                    print(f'PASS authenticated WebSocket {mode} canceled and verified STOP', flush=True)
                     return
                 time.sleep(.05)
             raise RuntimeError(f'WebSocket disconnect did not retire: {app.state.ros.snapshot()}')
@@ -63,7 +85,7 @@ def websocket_task(mode):
 
 def main():
     mode = sys.argv[1]
-    if mode in ('kill', 'disconnect'):
+    if mode in ('kill', 'disconnect', 'hold-stop'):
         websocket_task(mode)
         return
     monitor = RosMonitor()

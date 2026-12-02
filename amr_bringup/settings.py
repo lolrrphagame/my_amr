@@ -39,7 +39,8 @@ FILES = {
     'slam_params': SHARE / 'config/slam_amr.yaml',
 }
 PUBLIC_ARGUMENTS = ('public_domain', 'private_domain', 'pi', 'laptop', 'control_dir')
-ROBOT_ARGUMENTS = ('serial_port', 'lidar_port', 'lidar_baud', 'lidar_scan_mode', 'session_seconds')
+ROBOT_ARGUMENTS = ('serial_port', 'lidar_port', 'lidar_baud', 'lidar_scan_mode', 'session_seconds',
+                   'estop_gpio')
 NAV_ARGUMENTS = ('map', 'amcl_params', 'nav2_params', 'nav_bt')
 
 
