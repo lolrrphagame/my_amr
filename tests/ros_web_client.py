@@ -24,20 +24,53 @@ def manual_socket(client, csrf, headers, monitor):
 
     wait_for(stationary)
     packet = dict(type='manual', csrf=csrf)
-    for close_while_held in (False, True):
+    for direction, seconds, close_while_held in (
+            ('forward', 31.5, False), ('backward', 1., False),
+            ('left', 1., False), ('right', 1., True)):
         with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
-            socket.send_json(dict(type='manual_speed', value=.05, csrf=csrf))
-            wait_for(lambda state: state.get('manual_speed') == .05)
-            socket.send_json(dict(packet, phase='start', direction='forward'))
+            if direction == 'forward':
+                socket.send_json(dict(type='manual_speed', value=.05, csrf=csrf))
+                wait_for(lambda state: state.get('manual_speed') == .05)
+            socket.send_json(dict(packet, phase='start', direction=direction))
             running = False
-            for _ in range(9):
-                time.sleep(.09)
+            start = time.monotonic()
+            while time.monotonic() - start < seconds:
+                time.sleep(.10)
                 socket.send_json(dict(packet, phase='hold'))
-                running |= monitor.snapshot().get('drive', {}).get('state') == 'RUNNING'
-            assert running, monitor.snapshot()
+                drive = monitor.snapshot().get('drive', {})
+                current = drive.get('state') in ('RUNNING', 'STARTING')
+                if running:
+                    assert current, (monitor.snapshot().get('reason'), drive)
+                elif current:
+                    left, right = drive['requested_rpm']
+                    assert ((left > 0, right > 0) == {
+                        'forward': (True, True), 'backward': (False, False),
+                        'left': (False, True), 'right': (True, False),
+                    }[direction]), drive
+                    running = True
+            assert running, (monitor.snapshot().get('reason'), monitor.snapshot().get('drive'))
             if not close_while_held:
                 socket.send_json(dict(packet, phase='stop'))
                 wait_for(stationary)
+        wait_for(stationary)
+
+    obstacle = Path(os.environ['AMR_MOCK_OBSTACLE'])
+    with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
+        obstacle.write_text('manual-front')
+        try:
+            time.sleep(.40)
+            socket.send_json(dict(packet, phase='start', direction='forward'))
+            for _ in range(7):
+                time.sleep(.10)
+                socket.send_json(dict(packet, phase='hold'))
+                assert monitor.snapshot().get('drive', {}).get('stop_verified')
+        finally:
+            obstacle.unlink(missing_ok=True)
+        for _ in range(7):
+            time.sleep(.10)
+            socket.send_json(dict(packet, phase='hold'))
+            assert monitor.snapshot().get('drive', {}).get('stop_verified')
+        socket.send_json(dict(packet, phase='stop'))
         wait_for(stationary)
 
     with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
@@ -45,7 +78,7 @@ def manual_socket(client, csrf, headers, monitor):
             socket.send_json(dict(packet, phase='hold'))
             time.sleep(.1)
         assert stationary(monitor.snapshot())
-    print('PASS authenticated Web Manual speed, hold, release, disconnect and no cached replay',
+    print('PASS authenticated Web Manual, four directions, 30 s hold, release, disconnect, obstacle and no replay',
           flush=True)
 
 

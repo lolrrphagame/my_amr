@@ -101,6 +101,9 @@ def fake_lidar():
                              'manual-turn': math.pi / 2}[obstacle_kind]
                 if abs(math.remainder(angle - yaw - direction, 2 * math.pi)) < .055:
                     distance = min(distance, .22)
+            elif obstacle_kind == 'manual-unknown-rear':
+                if abs(math.remainder(angle - yaw - math.pi, 2 * math.pi)) < .4:
+                    distance = math.nan
             elif obstacle_kind is not None:
                 # Ray-circle intersection for an obstacle absent from the saved map.
                 jitter = .018 if scan_count % 2 == 0 else -.018
@@ -130,7 +133,7 @@ def fake_lidar():
             initialized = True
 
     node.create_subscription(Odometry, '/odom', odom, 10)
-    node.create_timer(.15, publish)
+    node.create_timer(.129 if os.environ.get('AMR_MOCK_MANUAL_TIMING') else .15, publish)
     try:
         rclpy.spin(node)
     except (rclpy.executors.ExternalShutdownException, KeyboardInterrupt):
@@ -141,7 +144,7 @@ def fake_lidar():
 
 
 class MockUart:
-    def __init__(self, checkout):
+    def __init__(self, checkout, *, manual_timing=False):
         sys.path[:0] = [str(checkout), str(checkout / 'tests')]
         from test_amr_uart_startup import Firmware33
 
@@ -152,6 +155,8 @@ class MockUart:
         self.firmware = Firmware33(RealClock())
         self.commands = collections.Counter()
         self.velocities = []
+        self.velocity_times = []
+        self.manual_timing = manual_timing
         self.last = time.monotonic()
         self.ticks = [0., 0.]
         self.pty, slave = pty.openpty()
@@ -192,6 +197,12 @@ class MockUart:
                 reply = self.firmware.reply(request)
                 if request.startswith('V ') and reply and reply.startswith('OK '):
                     self.velocities.append(tuple(map(float, request.split()[1:])))
+                    self.velocity_times.append(now)
+                if self.manual_timing:
+                    if request == 'Q':
+                        time.sleep(.030 + (self.commands['Q'] % 2) * .001)
+                    elif request.startswith('V '):
+                        time.sleep(.006)
                 if reply:
                     try:
                         os.write(self.pty, reply.encode() + b'\n')
@@ -233,6 +244,80 @@ def stop(process):
 
 
 
+def keyboard_ui_trial(args, directory, env, uart):
+    """Drive the real Tk W/A/S/D program on an isolated X11 display."""
+    import rclpy
+    from rclpy.qos import qos_profile_action_status_default
+    from std_msgs.msg import String
+
+    ros = dict(ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
+               RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
+    os.environ.update(ros)
+    env = dict(env, **ros)
+    rclpy.init()
+    node = rclpy.create_node('manual_ui_check')
+    status = {}
+    node.create_subscription(String, '/amr/navigation_state',
+                             lambda msg: status.update(json.loads(msg.data)), qos_profile_action_status_default)
+
+    def wait(check, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            rclpy.spin_once(node, timeout_sec=.02)
+            if check():
+                return
+        raise AssertionError((status.get('reason'), status.get('drive')))
+
+    def xdo(*arguments):
+        return subprocess.check_output(['xdotool', *arguments], env=env, text=True, timeout=10.).strip()
+
+    def stopped():
+        return status.get('manual_ready') and not uart.firmware.armed and not uart.firmware.running
+
+    with (directory / 'keyboard.log').open('x') as log:
+        keyboard = subprocess.Popen([sys.executable, args.checkout / 'tools/amr_manual_keyboard.py'],
+                                    env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            window = xdo('search', '--sync', '--onlyvisible', '--name', 'AMR keyboard hold-to-drive').splitlines()[0]
+            xdo('windowfocus', window)
+            wait(stopped, 10.)
+            for key, left_positive, right_positive in (
+                    ('w', True, True), ('s', False, False), ('a', False, True), ('d', True, False)):
+                # The Tk window consumes readiness on its own ROS polling timer.
+                wait_until = time.monotonic() + .30
+                wait(lambda: time.monotonic() >= wait_until, 1.)
+                count = len(uart.velocities)
+                arms, stops = (uart.commands[name] for name in ('ARM_CONT', 'STOP'))
+                xdo('keydown', key)
+                duration = 31.5 if key == 'w' else .7
+                until = time.monotonic() + duration
+                wait(lambda: time.monotonic() >= until, duration + 1.)
+                assert (uart.firmware.running
+                        and (uart.commands['ARM_CONT'], uart.commands['STOP']) == (arms + 1, stops)), (
+                            key, uart.commands, status.get('reason'))
+                left, right = uart.velocities[-1]
+                assert (left > 0., right > 0.) == (left_positive, right_positive)
+                if key == 'w':
+                    updates = uart.velocity_times[count:]
+                    longest = max(b - a for a, b in zip(updates, updates[1:]))
+                    assert updates[-1] - updates[0] >= 30. and longest < .23
+                    print(f'PASS Tk Keyboard W hold: {updates[-1] - updates[0]:.2f} s, '
+                          f'{len(updates)} UART V updates, max gap {longest * 1000:.1f} ms', flush=True)
+                if key == 'd':
+                    root = re.search(r'Window id: (0x[0-9a-f]+)',
+                                     subprocess.check_output(['xwininfo', '-root'], env=env, text=True))
+                    assert root is not None
+                    xdo('windowfocus', str(int(root[1], 16)))
+                    wait(stopped, 4.)
+                xdo('keyup', key)
+                wait(stopped, 4.)
+        finally:
+            stop(keyboard)
+            node.destroy_node()
+            rclpy.try_shutdown()
+    print('PASS actual Tk W/A/S/D changes, key release, focus loss and stopped firmware', flush=True)
+
+
 def manual_trial(args, directory, env, uart):
     import rclpy
     from geometry_msgs.msg import TwistStamped
@@ -240,18 +325,19 @@ def manual_trial(args, directory, env, uart):
     from rclpy.qos import qos_profile_action_status_default
     from std_msgs.msg import String
     from amr_ground_protocol import command_qos
-    import secrets
 
     os.environ.update(ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
                       RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
     sys.path.insert(0, str(args.checkout))
     rclpy.init()
     node = rclpy.create_node('amr_manual_keyboard')
+    monitor = rclpy.create_node('pbl4_web_monitor')
     status, maps = {}, []
     node.create_subscription(String, '/amr/navigation_state',
                              lambda msg: status.update(json.loads(msg.data)), qos_profile_action_status_default)
     node.create_subscription(OccupancyGrid, '/map', maps.append, qos_profile_action_status_default)
     writer = node.create_publisher(TwistStamped, '/amr/manual_intent', command_qos())
+    monitor.create_publisher(TwistStamped, '/amr/manual_web_intent', command_qos())
 
     def observed(predicate, timeout=12.):
         end = time.monotonic() + timeout
@@ -261,10 +347,10 @@ def manual_trial(args, directory, env, uart):
                 return
         raise AssertionError(status)
 
-    def publish(token, phase, linear=0., angular=0.):
+    def publish(press, linear=0., angular=0.):
         message = TwistStamped()
         message.header.stamp = node.get_clock().now().to_msg()
-        message.header.frame_id = f'{phase}/{token}'
+        message.header.frame_id = f'manual/{press}'
         message.twist.linear.x, message.twist.angular.z = linear, angular
         writer.publish(message)
 
@@ -273,26 +359,34 @@ def manual_trial(args, directory, env, uart):
                  and status.get('drive', {}).get('stop_verified')
                  and not uart.firmware.running and not uart.firmware.armed)
 
-    def hold(linear, angular, *, moving=True):
-        token = secrets.token_hex(16)
+    def hold(linear, angular, *, moving=True, seconds=.65):
+        press = time.time_ns()
         count = len(uart.velocities)
+        arms, stops = (uart.commands[key] for key in ('ARM_CONT', 'STOP'))
         ready = time.monotonic()
-        publish(token, 'start', linear, angular)
-        while time.monotonic() - ready < .6:
-            rclpy.spin_once(node, timeout_sec=.06)
-            time.sleep(.015)
-            publish(token, 'hold', linear, angular)
+        while time.monotonic() - ready < seconds:
+            publish(press, linear, angular)
+            end = time.monotonic() + .065
+            while time.monotonic() < end:
+                rclpy.spin_once(node, timeout_sec=.01)
         if moving:
-            assert len(uart.velocities) > count, status
+            assert uart.commands['ARM_CONT'] == arms + 1 and uart.commands['STOP'] == stops, status
+            assert len(uart.velocities) > count and uart.firmware.running, status
             left, right = uart.velocities[-1]
             assert max(abs(left), abs(right)) <= 15.
             if linear:
                 assert left * linear > 0. and right * linear > 0.
             else:
                 assert left * angular < 0. and right * angular > 0.
+            if seconds > 30:
+                updates = uart.velocity_times[count:]
+                longest = max(b - a for a, b in zip(updates, updates[1:]))
+                assert updates[-1] - updates[0] >= 30. and longest < .23, (len(updates), longest)
+                print(f'PASS Keyboard 30 s continuous UART motion: {len(updates)} V updates, '
+                      f'largest gap {longest * 1000:.1f} ms', flush=True)
         else:
             assert len(uart.velocities) == count, status
-        return token
+        return press
 
     try:
         verified_stop()
@@ -300,17 +394,36 @@ def manual_trial(args, directory, env, uart):
         assert node.count_publishers('/map') == 1
         assert not any(name == 'amcl' for name in node.get_node_names())
         for linear, angular in ((.045, 0.), (-.05, 0.), (0., .25), (0., -.25)):
-            token = hold(linear, angular)
-            publish(token, 'stop')
+            press = hold(linear, angular, seconds=31.5 if linear == .045 else .65)
+            publish(press)
             verified_stop()
-        token = hold(.05, 0.)
+        press = hold(.05, 0.)
         verified_stop()  # No further input, simulating a dead key source.
         count = len(uart.velocities)
         for _ in range(6):
-            publish(token, 'hold', .05, 0.)
+            publish(press, .05, 0.)
             rclpy.spin_once(node, timeout_sec=.05)
             time.sleep(.04)
         assert len(uart.velocities) == count
+        press = hold(.045, 0.)
+        drop = directory / 'drop-manual'
+        drop.touch()
+        try:
+            for _ in range(9):
+                publish(press, .045, 0.)
+                rclpy.spin_once(node, timeout_sec=.02)
+                time.sleep(.05)
+            assert not uart.firmware.armed
+            observed(lambda: status.get('drive', {}).get('stop_reason') == 'MANUAL_COMMAND_EXPIRED')
+            count = len(uart.velocities)
+        finally:
+            drop.unlink()
+        for _ in range(7):
+            publish(press, .045, 0.)
+            rclpy.spin_once(node, timeout_sec=.02)
+            time.sleep(.05)
+        assert len(uart.velocities) == count
+        verified_stop()
         obstacle = directory / 'obstacle'
         for case, linear, angular in (('manual-front', .045, 0.), ('manual-rear', -.045, 0.),
                                       ('manual-turn', 0., .25)):
@@ -319,6 +432,15 @@ def manual_trial(args, directory, env, uart):
             hold(linear, angular, moving=False)
             obstacle.unlink()
             verified_stop()
+        # Partially blind behind the robot is outside the forward swept volume.
+        obstacle.write_text('manual-unknown-rear')
+        time.sleep(.45)
+        press = hold(.045, 0.)
+        publish(press)
+        verified_stop()
+        hold(-.045, 0., moving=False)
+        obstacle.unlink()
+        verified_stop()
         print('PASS four Manual directions, release, source timeout, stale hold and collision envelopes',
               flush=True)
         out = directory / 'saved_maps'
@@ -333,20 +455,22 @@ def manual_trial(args, directory, env, uart):
         print('PASS live SLAM without AMCL, map saved and overwrite rejected', flush=True)
         return yaml_file
     finally:
+        monitor.destroy_node()
         node.destroy_node()
         rclpy.try_shutdown()
 
 def run(args):
     directory = Path(tempfile.mkdtemp(prefix='amr-bringup-mock-'))
     print(f'Mock bringup logs {directory}', flush=True)
-    uart = MockUart(args.checkout)
+    manual_timing = args.scenario in ('manual-mapping', 'manual-web', 'manual-keyboard-ui')
+    uart = MockUart(args.checkout, manual_timing=manual_timing)
     lidar, slave = pty.openpty()
     lidar_path = os.ttyname(slave)
     os.close(slave)
     robot = laptop = None
     goal_node = paused_amcl = None
     web_process = None
-    width = 240 if args.scenario in ('long', 'replan', *PATH_SCENARIOS) else 80
+    width = 240 if args.scenario in ('long', 'replan', *PATH_SCENARIOS) else 140 if manual_timing else 80
     try:
         env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
                    AMR_MOCK_START_POSE=str(directory / 'start-pose'),
@@ -354,6 +478,8 @@ def run(args):
                    AMR_MOCK_ROOM_END=str(width * .05 - 2.05),
                    AMR_MOCK_OBSTACLE=str(directory / 'obstacle'),
                    AMR_MOCK_INVALID_SCAN=str(directory / 'invalid-scan'))
+        if manual_timing:
+            env['AMR_MOCK_MANUAL_TIMING'] = '1'
         # Keep ROS domains and local activation sockets independent of live bringup.
         runtime = directory / 'runtime'
         runtime.mkdir(mode=0o700)
@@ -361,6 +487,31 @@ def run(args):
             "from pathlib import Path\nimport sys\n"
             "from amr_bringup import settings\n"
             f"settings.runtime_dir = lambda: Path({str(runtime)!r})\n")
+        if manual_timing:
+            test_setup += (
+                "import itertools, time\n"
+                "from rclpy.node import Node\n"
+                "from rclpy.publisher import Publisher\n"
+                "from geometry_msgs.msg import TwistStamped\n"
+                "delays = itertools.cycle((.002, .008, .004, .012))\n"
+                f"drop_manual = Path({str(directory / 'drop-manual')!r})\n"
+                "publish = Publisher.publish\n"
+                "def jitter(self, msg):\n"
+                "    if self.topic_name == '/amr/manual_cmd_vel' and drop_manual.exists(): return\n"
+                "    if isinstance(msg, TwistStamped) and self.topic_name in "
+                "('/amr/manual_cmd_vel', '/amr/cmd_vel'): time.sleep(next(delays))\n"
+                "    return publish(self, msg)\n"
+                "Publisher.publish = jitter\n"
+                "create_timer = Node.create_timer\n"
+                "ticks = itertools.count(1)\n"
+                "def timer(self, period, callback, *args, **kwargs):\n"
+                "    if self.get_name() == 'amr_serial_bridge' and period == .06:\n"
+                "        def scheduled():\n"
+                "            if next(ticks) % 37 == 0: time.sleep(.075)\n"
+                "            callback()\n"
+                "        return create_timer(self, period, scheduled, *args, **kwargs)\n"
+                "    return create_timer(self, period, callback, *args, **kwargs)\n"
+                "Node.create_timer = timer\n")
         if args.scenario in ('recovery', 'auto-recovery'):
             test_setup += (
                 "from nav_msgs.msg import Odometry\n"
@@ -469,16 +620,31 @@ def run(args):
                             'web_control:=true', 'rviz:=false')
             runner = Path(__file__).with_name('ros_web_client.py')
             web_env = dict(os.environ, PYTHONPATH=str(args.dashboard / 'backend'),
+                           AMR_MOCK_OBSTACLE=env['AMR_MOCK_OBSTACLE'],
+                           AMR_MOCK_PAUSE_SCAN=env['AMR_MOCK_PAUSE_SCAN'],
                            ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
                            RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
             subprocess.run([args.dashboard / 'backend/.venv/bin/python', runner, 'manual'],
-                           env=web_env, check=True, timeout=37)
+                           env=web_env, check=True, timeout=100)
             assert uart.commands['V'] > 0
+            updates = uart.velocity_times
+            continuous = 0.
+            start = updates[0]
+            for last, next_update in zip(updates, updates[1:]):
+                if next_update - last >= .23:
+                    continuous = max(continuous, last - start)
+                    start = next_update
+            continuous = max(continuous, updates[-1] - start)
+            assert continuous >= 30., continuous
+            print(f'PASS Web continuous UART motion: {continuous:.2f} s', flush=True)
             assert not uart.firmware.armed and not uart.firmware.running
             return
-        if args.scenario == 'manual-mapping':
+        if args.scenario in ('manual-mapping', 'manual-keyboard-ui'):
             robot = launch('robot_bringup', robot_log, env, *common, 'mode:=mapping', 'manual_motion:=true')
             laptop = launch('mapping', laptop_log, env, *common, 'manual_motion:=true', 'rviz:=false')
+            if args.scenario == 'manual-keyboard-ui':
+                keyboard_ui_trial(args, directory, env, uart)
+                return
             saved_map = manual_trial(args, directory, env, uart)
             stop(laptop)
             stop(robot)
@@ -1294,7 +1460,7 @@ if __name__ == '__main__':
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
-                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'visualization', 'turn-resume', 'manual-mapping', 'manual-web', *WAYPOINT_SCENARIOS,
+                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'visualization', 'turn-resume', 'manual-mapping', 'manual-web', 'manual-keyboard-ui', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),

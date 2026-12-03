@@ -1,5 +1,19 @@
 # PBL4 master acceptance
 
+## Manual Control refactor
+
+Manual Mapping selects one local operator source and forwards its stamped
+velocity to `/amr/manual_cmd_vel`. The Pi checks that command and the swept
+area using the local LiDAR, then runs the shared UART drive path. The
+Keyboard and authenticated Web tests sustained continuous UART motion for
+over 30 seconds in the delayed hardware mock. Nav2 completed ten native
+goals and a three-point FollowWaypoints run. The new release was deployed
+to both hosts and verified in stationary-only Mapping. Powered motion
+still requires supervised acceptance.
+
+See [Manual architecture, timing and acceptance](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/MASTER_ACCEPTANCE.md)
+and the [three-terminal procedure](QUICK_START.md).
+
 ## Portable offline LAN for the defense
 
 The three-terminal procedure reads the Dashboard LAN configuration from
