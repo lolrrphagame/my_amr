@@ -608,7 +608,7 @@ swept clearance, heading transitions and tracking error first.
 
 | Workload | Evidence |
 | --- | --- |
-| Navigation recovery | Ten consecutive Goals and a three-point FollowWaypoints route succeeded with actual Humble Nav2 and mock UART. Injected odom, odom TF, localization and scan loss recovered automatically using the mock E-stop opt-in. The manual-recovery workloads included invalid range metadata, repeated interruptions, delayed native results, and operator STOP. |
+| Navigation recovery | Ten consecutive Goals and a three-point FollowWaypoints route succeeded with actual Humble Nav2 and mock UART. Injected odom, odom TF, localization and scan loss recovered automatically using the mock E-stop opt-in. The manual-recovery workloads included invalid range metadata, repeated interruptions, delayed native results, operator STOP, and a temporary bridge-readiness flap on the same epoch. |
 | Path cleanup | The ROS visualization relay retained a nonempty path during Pause and cleared it after success, cancel and abort without republishing a stale path. The Dashboard and RViz use that relay. |
 | Manual | Mock ESP32 received all four directions, stopped on release and expired input, and rejected stale holds. Front, rear and turning envelopes refused commands with obstacles. An authenticated WebSocket applied 0.050 m/s, moved through the gate, stopped on release and disconnect, and rejected hold-only replay. Browser tests cover W/A/S/D, blur, a direction button and map-specific Home. |
 | SLAM | A fresh SLAM Toolbox session published an occupancy grid without AMCL. The standard saver wrote a 78 × 78, 0.05 m/pixel map, rejected overwrite, and Nav2 loaded the saved map after verified STOP and a mode restart in mock. |

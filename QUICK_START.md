@@ -98,10 +98,19 @@ source ~/dev_ws/install/setup.bash
 ros2 launch my_amr mapping.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 stationary_only:=true
 ```
 
-For standalone Manual, use `mode:=teleop` on the Pi and
-`teleop.launch.py` on the Laptop. Motion commissioning with a PTY or
-qualified hardware uses `manual_motion:=true` instead of
-`stationary_only:=true` on both hosts. Choose one Manual input:
+For standalone Manual, start these commands from fresh shells with the
+same ROS overlays as above:
+
+```bash
+# Pi
+ros2 launch my_amr robot_bringup.launch.py mode:=teleop pi:=192.168.1.11 laptop:=192.168.1.9 control_dir:="$HOME/amr_uart_navigation" stationary_only:=true
+# Laptop
+ros2 launch my_amr teleop.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 stationary_only:=true
+```
+
+Motion commissioning with a PTY or qualified hardware uses
+`manual_motion:=true` instead of `stationary_only:=true` on both hosts.
+Choose one Manual input:
 
 - Keyboard fallback uses the Laptop launch above. In another Laptop
   terminal run the following and keep the window focused for W/A/S/D.

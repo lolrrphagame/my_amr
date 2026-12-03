@@ -399,14 +399,15 @@ def run(args):
             )
         if args.scenario == 'bridge-flap':
             test_setup += (
-                "from amr_navigation_bridge import NavigationBridge\n"
+                "import json\n"
                 f"flap = Path({str(directory / 'bridge-flap')!r})\n"
-                "original_status = NavigationBridge.status\n"
-                "def transient(self):\n"
-                "    status = original_status(self)\n"
-                "    if flap.exists(): status['navigation_authorized'] = False\n"
-                "    return status\n"
-                "NavigationBridge.status = transient\n"
+                "original_dumps = json.dumps\n"
+                "def transient(value, *args, **kwargs):\n"
+                "    if (isinstance(value, dict) and 'command_epoch' in value\n"
+                "            and 'navigation_authorized' in value and flap.exists()):\n"
+                "        value = dict(value, navigation_authorized=False)\n"
+                "    return original_dumps(value, *args, **kwargs)\n"
+                "json.dumps = transient\n"
             )
         if monitored:
             test_setup += (
