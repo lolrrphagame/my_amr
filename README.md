@@ -1,7 +1,8 @@
 ## Physical AMR bringup
 
-The [Quick Start](QUICK_START.md) runs ROS 2 Humble on the Pi at
-`192.168.1.11` and the Laptop at `192.168.1.9`. The
+The [Quick Start](QUICK_START.md) runs ROS 2 Humble on the Pi and Laptop using
+the Dashboard launcher and the shared LAN configuration at
+`~/.config/pbl4/lan.env`. The
 [master acceptance report](docs/MASTER_ACCEPTANCE.md) records the control
 path, regression results, physical test limits and rollback.
 

@@ -1,15 +1,19 @@
 # PBL4 AMR quick start
 
 Use an Ubuntu desktop terminal for RViz. Close previous bringups and keep the
-physical E-stop accessible. Both hosts use synchronized wall clocks, ROS 2
-Humble and ROS domain 42 on the trusted robot LAN.
+physical E-stop accessible. Open the three main terminals on the Laptop in
+`~/Projects/PBL4_Dashboard`. The launcher uses `~/.config/pbl4/lan.env` for
+the Pi, Laptop, DDS profile and HTTPS origin. Run `./amr-network.sh check`
+before enabling motion. See [offline LAN and Tenda quick start](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/QUICK_START.md)
+for address setup, LAN Chrony, browser backup and Dashboard trust.
 
 ## Terminal 1 · Raspberry Pi 4
 
-On `robot1` at `192.168.1.11`:
+From the Laptop, start the Pi over SSH.
 
 ```bash
-source /opt/ros/humble/setup.bash && source ~/robot_ws/install-navigation/setup.bash && ros2 launch my_amr robot_bringup.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 control_dir:="$HOME/amr_uart_navigation"
+cd ~/Projects/PBL4_Dashboard
+./amr-network.sh pi navigation
 ```
 
 Wait for UART startup and the LiDAR scan mode. This command makes motor
@@ -19,10 +23,11 @@ for feedback and STOP verification only.
 
 ## Terminal 2 · Laptop
 
-On the Laptop at `192.168.1.9`:
+From a second Laptop terminal.
 
 ```bash
-source /opt/ros/humble/setup.bash && source ~/dev_ws/install/setup.bash && ros2 launch my_amr navigation.launch.py pi:=192.168.1.11 laptop:=192.168.1.9
+cd ~/Projects/PBL4_Dashboard
+./amr-network.sh laptop navigation
 ```
 
 1. Set an approximate **2D Pose Estimate** in RViz. Check the scan overlay and
@@ -41,8 +46,8 @@ source /opt/ros/humble/setup.bash && source ~/dev_ws/install/setup.bash && ros2 
 Append `stationary_only:=true rviz:=false` on the Laptop for a headless
 stationary check. Choose a different saved map with
 `map:=/absolute/path/map.yaml`. The default is
-`~/dev_ws/maps/amr_home_trial_01.yaml`. Override the shared DDS domain with
-`public_domain:=N` on both hosts and `ROS_DOMAIN_ID=N` on the Dashboard.
+`~/dev_ws/maps/amr_home_trial_01.yaml`. Set a different shared DDS domain with
+`ROS_DOMAIN_ID` in the LAN file. The default is 42.
 
 ## Terminal 3 · Dashboard on the Laptop
 
@@ -50,7 +55,7 @@ stationary check. Choose a different saved map with
 cd ~/Projects/PBL4_Dashboard && ./start-dashboard-ros.sh
 ```
 
-Open **https://192.168.1.9:8443** and sign in with the existing LAN account.
+Open the HTTPS URL printed by Terminal 3 and sign in with the existing LAN account.
 The Dashboard monitors the RViz launch by default. For exclusive Web
 control, stop and relaunch Terminal 2 with `web_control:=true rviz:=false`.
 An Operator can then set the initial pose, wait for **READY** and submit a
@@ -82,30 +87,27 @@ Manual motor commands are disabled by default on the current robot pending
 isolated hardware acceptance. The commands below check LiDAR and SLAM with
 motor power isolated.
 
-Pi, for Mapping:
+Terminal 1 for Mapping.
 
 ```bash
-source /opt/ros/humble/setup.bash
-source ~/robot_ws/install-navigation/setup.bash
-ros2 launch my_amr robot_bringup.launch.py mode:=mapping pi:=192.168.1.11 laptop:=192.168.1.9 control_dir:="$HOME/amr_uart_navigation" stationary_only:=true
+cd ~/Projects/PBL4_Dashboard
+./amr-network.sh pi mapping stationary_only:=true
 ```
 
-Laptop, for Mapping with RViz:
+Terminal 2 for Mapping with RViz.
 
 ```bash
-source /opt/ros/humble/setup.bash
-source ~/dev_ws/install/setup.bash
-ros2 launch my_amr mapping.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 stationary_only:=true
+cd ~/Projects/PBL4_Dashboard
+./amr-network.sh laptop mapping stationary_only:=true
 ```
 
-For standalone Manual, start these commands from fresh shells with the
-same ROS overlays as above:
+For standalone Manual, use the same Laptop terminals.
 
 ```bash
-# Pi
-ros2 launch my_amr robot_bringup.launch.py mode:=teleop pi:=192.168.1.11 laptop:=192.168.1.9 control_dir:="$HOME/amr_uart_navigation" stationary_only:=true
-# Laptop
-ros2 launch my_amr teleop.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 stationary_only:=true
+# Terminal 1
+./amr-network.sh pi teleop stationary_only:=true
+# Terminal 2
+./amr-network.sh laptop teleop stationary_only:=true
 ```
 
 Motion commissioning with a PTY or qualified hardware uses
@@ -116,9 +118,7 @@ Choose one Manual input:
   terminal run the following and keep the window focused for W/A/S/D.
 
   ```bash
-  source /opt/ros/humble/setup.bash
-  export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-  python3 ~/amr_phase_v3_work/ESP32_AMR/tools/amr_manual_keyboard.py --speed 0.045
+  ./amr-network.sh ros -- python3 ~/amr_phase_v3_work/ESP32_AMR/tools/amr_manual_keyboard.py --speed 0.045
   ```
 
 - Dashboard input uses `web_control:=true` on the Laptop Mapping or
@@ -130,10 +130,7 @@ When the wheels have stopped and SLAM Toolbox owns `/map`, save the map
 from an authorized Laptop terminal. Choose a name that has not been used.
 
 ```bash
-source /opt/ros/humble/setup.bash
-source ~/dev_ws/install/setup.bash
-export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-ros2 run my_amr amr_save_map amr_classroom_defense
+./amr-network.sh ros -- ros2 run my_amr amr_save_map amr_classroom_defense
 ```
 
 ### Demonstration sequence
@@ -146,9 +143,7 @@ ros2 run my_amr amr_save_map amr_classroom_defense
 3. Start Pi Navigation using Terminal 1. On the Laptop load the saved map:
 
    ```bash
-   source /opt/ros/humble/setup.bash
-   source ~/dev_ws/install/setup.bash
-   ros2 launch my_amr navigation.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 map:="$HOME/dev_ws/maps/amr_classroom_defense.yaml"
+   ./amr-network.sh laptop navigation map:="$HOME/dev_ws/maps/amr_classroom_defense.yaml"
    ```
 
 4. Set Initial Pose, wait for READY and try a Goal, then a waypoint route.

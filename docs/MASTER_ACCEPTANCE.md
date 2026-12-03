@@ -1,5 +1,27 @@
 # PBL4 master acceptance
 
+## Portable offline LAN for the defense
+
+The three-terminal procedure reads the Dashboard LAN configuration from
+`~/.config/pbl4/lan.env`. It passes the current Pi and Laptop addresses and
+domain into the installed Humble launches, then creates a Fast DDS profile
+for each host. Domain 42 is the default. The Pi prefers `robot1.local` with
+a configured IPv4 fallback. The dashboard HTTPS origin follows the Laptop's
+LAN address and retains the existing CA and account store.
+
+On VNPT, the stationary-only Pi and Laptop saw LiDAR, odometry, TF, maps,
+command endpoints, and native plus public Nav2 actions. SLAM saved a test
+YAML/PNG pair. Nav2 loaded it and AMCL published a `map` pose after Initial
+Pose. The Pi verified final STOP after both Mapping and Navigation. No
+navigation goal or Manual command requiring wheel motion was sent.
+
+The isolated no-WAN test moved both DDS endpoints across two subnets. DDS
+worked in both directions and Chrony selected the LAN source. Caddy served
+verified certificates at both IPs with the existing CA. The physical Tenda
+handover, a real phone on Tenda and powered motion remain for supervised
+acceptance. See [offline Quick Start](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/QUICK_START.md)
+and [network acceptance](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/MASTER_ACCEPTANCE.md).
+
 ## Waypoint hold on a transient LiDAR delay
 
 The field log on 2 December 2026 at 23:58:22 +07 reported a structurally
