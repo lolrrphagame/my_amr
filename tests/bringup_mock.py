@@ -115,7 +115,8 @@ def fake_lidar():
                     distance = min(distance, projection - math.sqrt(discriminant))
             message.ranges.append(distance)
         if stale:
-            message.header.stamp = rclpy.time.Time(nanoseconds=time.time_ns() - 504_300_000).to_msg()
+            age = float(stale_file.read_text().strip() or '.5043')
+            message.header.stamp = rclpy.time.Time(nanoseconds=time.time_ns() - round(age * 1e9)).to_msg()
         if invalid_scan.exists():
             message.range_min, message.range_max = 0., 5.40200557997217e-42
         scan.publish(message)
@@ -144,7 +145,7 @@ def fake_lidar():
 
 
 class MockUart:
-    def __init__(self, checkout, *, manual_timing=False):
+    def __init__(self, checkout, *, manual_timing=False, navigation_timing=False):
         sys.path[:0] = [str(checkout), str(checkout / 'tests')]
         from test_amr_uart_startup import Firmware33
 
@@ -157,6 +158,7 @@ class MockUart:
         self.velocities = []
         self.velocity_times = []
         self.manual_timing = manual_timing
+        self.navigation_timing = navigation_timing
         self.last = time.monotonic()
         self.ticks = [0., 0.]
         self.pty, slave = pty.openpty()
@@ -198,9 +200,10 @@ class MockUart:
                 if request.startswith('V ') and reply and reply.startswith('OK '):
                     self.velocities.append(tuple(map(float, request.split()[1:])))
                     self.velocity_times.append(now)
-                if self.manual_timing:
+                if self.manual_timing or self.navigation_timing:
                     if request == 'Q':
-                        time.sleep(.030 + (self.commands['Q'] % 2) * .001)
+                        step = .001 if self.manual_timing else .005
+                        time.sleep(.030 + (self.commands['Q'] % 2) * step)
                     elif request.startswith('V '):
                         time.sleep(.006)
                 if reply:
@@ -463,14 +466,14 @@ def run(args):
     directory = Path(tempfile.mkdtemp(prefix='amr-bringup-mock-'))
     print(f'Mock bringup logs {directory}', flush=True)
     manual_timing = args.scenario in ('manual-mapping', 'manual-web', 'manual-keyboard-ui')
-    uart = MockUart(args.checkout, manual_timing=manual_timing)
+    uart = MockUart(args.checkout, manual_timing=manual_timing, navigation_timing=args.scenario == 'continuous')
     lidar, slave = pty.openpty()
     lidar_path = os.ttyname(slave)
     os.close(slave)
     robot = laptop = None
     goal_node = paused_amcl = None
     web_process = None
-    width = 240 if args.scenario in ('long', 'replan', *PATH_SCENARIOS) else 140 if manual_timing else 80
+    width = 240 if args.scenario in ('long', 'replan', 'continuous', *PATH_SCENARIOS) else 140 if manual_timing else 80
     try:
         env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
                    AMR_MOCK_START_POSE=str(directory / 'start-pose'),
@@ -512,7 +515,7 @@ def run(args):
                 "        return create_timer(self, period, scheduled, *args, **kwargs)\n"
                 "    return create_timer(self, period, callback, *args, **kwargs)\n"
                 "Node.create_timer = timer\n")
-        if args.scenario in ('recovery', 'auto-recovery'):
+        if args.scenario in ('recovery', 'auto-recovery', 'continuous'):
             test_setup += (
                 "from nav_msgs.msg import Odometry\n"
                 "from rclpy.publisher import Publisher\n"
@@ -528,7 +531,7 @@ def run(args):
                 "    return previous_publish(self, msg)\n"
                 "Publisher.publish = filtered_publish\n"
             )
-        if args.scenario == 'recovery':
+        if args.scenario in ('recovery', 'continuous'):
             test_setup += (
                 "from amr_navigation_link import VelocityReader\n"
                 "import amr_ground_protocol\n"
@@ -554,7 +557,18 @@ def run(args):
                 "VelocityReader.read = read\n"
                 "amr_ground_protocol.metadata_executor = executor\n"
             )
-        monitored = args.scenario in (*WAYPOINT_SCENARIOS[:-1], 'web-scan', 'auto-recovery')
+        if args.scenario == 'continuous':
+            test_setup += (
+                "from geometry_msgs.msg import TwistStamped\n"
+                f"pause_link = Path({str(directory / 'pause-link')!r})\n"
+                "send = Publisher.publish\n"
+                "def link(self, msg):\n"
+                "    if isinstance(msg, TwistStamped) and self.topic_name in "
+                "('/amr/cmd_vel', '/amr/navigation_cmd_vel') and pause_link.exists(): return\n"
+                "    return send(self, msg)\n"
+                "Publisher.publish = link\n"
+            )
+        monitored = args.scenario in (*WAYPOINT_SCENARIOS[:-1], 'web-scan', 'auto-recovery', 'continuous')
         if args.scenario == 'delayed-result':
             test_setup += (
                 "from amr_navigation_task import NavigationTasks\n"
@@ -580,7 +594,7 @@ def run(args):
                 f"flap = Path({str(directory / 'bridge-flap')!r})\n"
                 "original_dumps = json.dumps\n"
                 "def transient(value, *args, **kwargs):\n"
-                "    if (isinstance(value, dict) and 'command_epoch' in value\n"
+                "    if (isinstance(value, dict) and 'status_stamp_ns' in value\n"
                 "            and 'navigation_authorized' in value and flap.exists()):\n"
                 "        value = dict(value, navigation_authorized=False)\n"
                 "    return original_dumps(value, *args, **kwargs)\n"
@@ -898,7 +912,7 @@ def run(args):
                         scan_pause.unlink()
                         observed(lambda: retained().get('resume_ready'))
                         assert not pending.done()
-                        assert retained()['native_status'] in ('canceled', 'aborted')
+                        assert retained()['native_status'] in ('accepted', 'executing', 'canceled', 'aborted')
                         assert retained()['waypoint'] == waypoint
                         assert uart.commands['V'] == count
                         resume_task()
@@ -952,6 +966,112 @@ def run(args):
                     print('PASS E-stop press/release during hold stays latched, no automatic motion', flush=True)
             finally:
                 scan_pause.unlink(missing_ok=True)
+        elif args.scenario == 'continuous':
+            from amr_ground_protocol import CommandStamp
+            from geometry_msgs.msg import Twist, TwistStamped
+            from nav_msgs.msg import Odometry
+            from rclpy.qos import qos_profile_sensor_data
+            from sensor_msgs.msg import JointState, LaserScan
+
+            values = collections.defaultdict(list)
+            native_attempts, episodes = set(), []
+            stopping = confirmations = 0
+            previous_drive = None
+
+            def sample_interval(key, msg):
+                stamp = msg.header.stamp.sec * 1e9 + msg.header.stamp.nanosec
+                values[key].append(stamp / 1e6)
+
+            def observed_drive(message):
+                nonlocal stopping, previous_drive
+                data = json.loads(message.data)
+                drive, task = data.get('drive', {}), data.get('task') or {}
+                if task.get('dispatch_ns'):
+                    native_attempts.add(task['dispatch_ns'])
+                if drive.get('state') == 'STOPPING' and previous_drive != 'STOPPING':
+                    stopping += 1
+                previous_drive = drive.get('state')
+                for key in ('uart_query_ms', 'uart_velocity_ms', 'command_dds_ms', 'command_to_uart_ms'):
+                    if drive.get(key) is not None:
+                        values[key].append(drive[key])
+
+            def motor_command(msg):
+                if not (msg.twist.linear.x or msg.twist.angular.z):
+                    return
+                stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+                if msg.header.frame_id != 'base_link':
+                    stamp = CommandStamp.from_header(msg.header).source_ns
+                values['command_observed_ms'].append((time.time_ns() - stamp) / 1e6)
+
+            goal_node.create_subscription(String, '/amr/navigation_state', observed_drive,
+                                          qos_profile_action_status_default)
+            for kind, topic in ((Odometry, '/odom'), (JointState, '/joint_states'), (LaserScan, '/scan')):
+                goal_node.create_subscription(kind, topic, lambda msg, k=topic: sample_interval(k, msg),
+                                              qos_profile_sensor_data)
+            for topic in ('/amr/cmd_vel', '/amr/navigation_cmd_vel'):
+                goal_node.create_subscription(TwistStamped, topic, motor_command, qos_profile_sensor_data)
+            goal_node.create_subscription(Twist, '/amr/nav2_cmd_vel',
+                                          lambda msg: values['angular'].append(msg.angular.z),
+                                          qos_profile_sensor_data)
+            started = time.monotonic()
+            goal = new_motion(3.20)
+            pending = goal.get_result_async()
+            observed(lambda: retained().get('phase') == 'running')
+            public_stamp = retained()['started_ns']
+            stale_sample = Path(env['AMR_MOCK_STALE_SCAN'])
+            for key, gap in (('pause-odom', .2), ('pause-odom', .3934), ('pause-command', .4),
+                             ('pause-link', .30), ('pause-scan', .5911), ('pause-scan', .6),
+                             ('pause-scan', 1.5), ('pause-scan', 3.), ('pause-scan', 10.)):
+                prior_attempt = retained()['dispatch_ns']
+                trigger = directory / key
+                trigger.touch()
+                if key == 'pause-scan' and gap == .5911:
+                    stale_sample.write_text('1.3444')
+                until = time.monotonic() + gap
+                held = False
+                while time.monotonic() < until:
+                    rclpy.spin_once(goal_node, timeout_sec=.015)
+                    held |= retained().get('phase') == 'paused'
+                trigger.unlink()
+                count = uart.commands['V']
+                observed(lambda: (retained().get('phase') == 'running' and uart.commands['V'] > count)
+                         or retained().get('resume_ready'), 15.)
+                if retained().get('resume_ready'):
+                    confirmations += 1
+                    resume_task()
+                    observed(lambda: uart.commands['V'] > count, 15.)
+                assert not pending.done() and retained()['started_ns'] == public_stamp
+                episodes.append(dict(source=key, injection_s=gap, observed_hold=held,
+                                     same_native=retained()['dispatch_ns'] == prior_attempt))
+            assert response(pending, 100.).status == GoalStatus.STATUS_SUCCEEDED
+            verified_stop()
+            idle_ready()
+
+            def stats(samples):
+                samples = sorted(samples)
+                if not samples:
+                    return None
+                return {name: round(samples[round(pct * (len(samples) - 1))], 2)
+                        for name, pct in (('p50', .50), ('p95', .95), ('p99', .99), ('max', 1.))}
+
+            metrics = {key: stats(values[key]) for key in (
+                'uart_query_ms', 'uart_velocity_ms', 'command_dds_ms',
+                'command_to_uart_ms', 'command_observed_ms')}
+            for topic in ('/joint_states', '/odom', '/scan'):
+                stamps = values[topic]
+                metrics[topic + '_interval_ms'] = stats([b - a for a, b in zip(stamps, stamps[1:]) if b >= a])
+            signs = [math.copysign(1, value) for value in values['angular'] if abs(value) > 1e-6]
+            print(json.dumps(dict(
+                elapsed_s=round(time.monotonic() - started, 2), goals_completed=1, goals_lost=0,
+                native_attempts=len(native_attempts), stops=stopping, confirmations=confirmations,
+                native_canceled=laptop_log.read_text().count('[bt_navigator]: Goal canceled'),
+                command_expired=robot_log.read_text().count('NAVIGATION_COMMAND_EXPIRED'),
+                feedback_expired=robot_log.read_text().count('NAVIGATION_FEEDBACK_EXPIRED'),
+                angular_reversals=sum(a != b for a, b in zip(signs, signs[1:])),
+                intervals=metrics, episodes=episodes)), flush=True)
+            if args.expect_continuous:
+                assert confirmations == 0
+                assert any(case['observed_hold'] and case['same_native'] for case in episodes)
         elif args.scenario == 'auto-recovery':
             goal = new_motion(.85)
             pending = goal.get_result_async()
@@ -984,11 +1104,11 @@ def run(args):
             (directory / 'pause-scan').touch()
             observed(lambda: retained().get('phase') == 'paused')
             flap = directory / 'bridge-flap'
-            epoch = readiness['drive']['command_epoch']
+            dispatch = retained()['dispatch_ns']
             flap.touch()
             time.sleep(.35)
             observed(lambda: not readiness['drive']['navigation_authorized'])
-            assert readiness['drive']['command_epoch'] == epoch
+            assert retained()['dispatch_ns'] == dispatch
             assert readiness['drive']['command_link_live'] and not pending.done()
             assert retained()['phase'] == 'paused'
             flap.unlink()
@@ -1023,7 +1143,7 @@ def run(args):
             scan_pause.touch()
             observed(lambda: retained().get('phase') == 'paused')
             verified_stop()
-            observed(lambda: plotted and not plotted[-1].poses)
+            assert plotted[-1].poses
             scan_pause.unlink()
             resume_task()
             result(goal, GoalStatus.STATUS_SUCCEEDED)
@@ -1041,15 +1161,15 @@ def run(args):
             assert response(stop_client.call_async(Trigger.Request()), 3.).success
             pending = goal.get_result_async()
             observed(lambda: retained().get('resume_ready'))
-            observed(lambda: plotted and not plotted[-1].poses)
-            assert not pending.done()
+            assert plotted[-1].poses and not pending.done()
             last_count = len(plotted)
             until = time.monotonic() + .6
             while time.monotonic() < until:
                 rclpy.spin_once(goal_node, timeout_sec=.05)
             assert not any(msg.poses for msg in plotted[last_count:])
             retire(goal)
-            print('PASS relay clears inactive paths on pause, STOP, success and cancel', flush=True)
+            observed(lambda: plotted and not plotted[-1].poses)
+            print('PASS relay preserves historical paths on pause and STOP, clears on success and cancel', flush=True)
         elif args.scenario == 'recovery':
             for case in ('pause-scan', *FEEDBACK_FAULTS):
                 goal = new_motion(.95)
@@ -1597,11 +1717,12 @@ if __name__ == '__main__':
         parser.add_argument('--startup-only', action='store_true')
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
-                            choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
+                            choices=('continuous', 'multi', 'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
                                      'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'visualization', 'turn-resume', 'narrow', 'obstacle-recovery', 'manual-mapping', 'manual-web', 'manual-keyboard-ui', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),
                             default='multi')
+        parser.add_argument('--expect-continuous', action='store_true')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),
                             metavar='PUBLIC_DOMAIN')
         parser.add_argument('--x', type=int, default=1128)

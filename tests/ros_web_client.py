@@ -146,7 +146,7 @@ def websocket_task(mode):
                         else:
                             raise RuntimeError('Dashboard did not report the LiDAR hold')
                         if mode == 'hold-resume':
-                            assert not sample['global_plan'] and (sample['navigation_task']['poses'][0]['x'] == target), sample
+                            assert sample['paths_stale'] and sample['global_plan'] and sample['navigation_task']['poses'][0]['x'] == target, sample
                         if mode == 'hold-stop':
                             socket.send_json({'type': 'stop', 'csrf': csrf})
                             for _ in range(20):
@@ -251,7 +251,7 @@ def replacement_socket(socket, csrf):
     send('stop')
     held = wait(lambda sample: task(sample).get('resume_ready') and 'STOP' in task(sample).get('reason', ''))
     assert target(held) == .62 and held['drive']['stop_verified']
-    assert not held['global_plan'] and not held['local_plan']
+    assert held['paths_stale']
     send('cancel')
     wait(lambda sample: sample.get('web_result') == 'canceled' and not task(sample))
 
