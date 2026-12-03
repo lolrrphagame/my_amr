@@ -106,6 +106,14 @@ def websocket_task(mode):
                 manual_socket(client, csrf, headers, app.state.ros)
                 return
             with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
+                if mode == 'replacement':
+                    replacement_socket(socket, csrf)
+                    return
+                if mode == 'cancel-retained':
+                    wait_sample(socket, csrf, lambda sample: (sample.get('navigation_task') or {}).get('resume_ready'))
+                    socket.send_json(dict(type='cancel', csrf=csrf))
+                    wait_sample(socket, csrf, lambda sample: sample.get('web_result') == 'canceled')
+                    return
                 for _ in range(100):
                     sample = socket.receive_json()
                     if (sample.get('ready') and sample.get('web_control')
@@ -138,7 +146,7 @@ def websocket_task(mode):
                         else:
                             raise RuntimeError('Dashboard did not report the LiDAR hold')
                         if mode == 'hold-resume':
-                            assert sample['global_plan'], sample
+                            assert not sample['global_plan'] and (sample['navigation_task']['poses'][0]['x'] == target), sample
                         if mode == 'hold-stop':
                             socket.send_json({'type': 'stop', 'csrf': csrf})
                             for _ in range(20):
@@ -175,19 +183,83 @@ def websocket_task(mode):
                     while True:
                         socket.receive_json()
                         socket.send_json({'type': 'keepalive', 'csrf': csrf})
-            deadline = time.monotonic() + 8.
-            while time.monotonic() < deadline:
-                snapshot = app.state.ros.snapshot()
-                if snapshot.get('web_result') in ('canceled', 'aborted') and snapshot.get('drive', {}).get('stop_verified'):
-                    print(f'PASS authenticated WebSocket {mode} canceled and verified STOP', flush=True)
-                    return
-                time.sleep(.05)
-            raise RuntimeError(f'WebSocket disconnect did not retire: {app.state.ros.snapshot()}')
+            with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
+                paused = wait_sample(socket, csrf, lambda sample: (
+                    (sample.get('navigation_task') or {}).get('resume_ready')
+                    and sample.get('drive', {}).get('stop_verified')), seconds=12.)
+                assert paused['navigation_task']['poses'][0]['x'] == target
+                if mode == 'hold-disconnect':
+                    socket.send_json(dict(type='resume', csrf=csrf))
+                    wait_sample(socket, csrf, lambda sample: sample.get('web_result') == 'succeeded', seconds=55.)
+                else:
+                    socket.send_json(dict(type='cancel', csrf=csrf))
+                    wait_sample(socket, csrf, lambda sample: sample.get('web_result') == 'canceled')
+            print(f'PASS authenticated WebSocket {mode}: retained task and verified STOP', flush=True)
+
+
+def wait_sample(socket, csrf, predicate, seconds=25., allow_error=False):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        sample = socket.receive_json()
+        if not allow_error:
+            assert 'error' not in sample, sample
+        if predicate(sample):
+            return sample
+        socket.send_json(dict(type='keepalive', csrf=csrf))
+    raise AssertionError(sample)
+
+
+def replacement_socket(socket, csrf):
+    def send(kind, **payload):
+        socket.send_json(dict(type=kind, csrf=csrf, **payload))
+
+    def wait(predicate, **kwargs):
+        return wait_sample(socket, csrf, predicate, **kwargs)
+
+    def task(sample):
+        return sample.get('navigation_task') or {}
+
+    def target(sample):
+        return (task(sample).get('poses') or [{}])[0].get('x')
+
+    def go(x):
+        send('navigate', pose=dict(x=x, y=0., yaw=0.))
+
+    wait(lambda sample: sample.get('ready') and sample.get('drive', {}).get('stop_verified'))
+    go(.90)
+    original = wait(lambda sample: target(sample) == .90 and sample['drive'].get('state') == 'RUNNING')
+    go(100.)
+    wait(lambda sample: 'error' in sample, allow_error=True)
+    wait(lambda sample: task(sample).get('started_ns') == task(original)['started_ns'])
+    go(1.45)
+    go(1.25)
+    running = wait(lambda sample: target(sample) == 1.25 and sample['drive'].get('state') == 'RUNNING')
+    assert task(running)['started_ns'] != task(original)['started_ns']
+    pause = Path(os.environ['AMR_MOCK_PAUSE_SCAN'])
+    pause.touch()
+    try:
+        wait(lambda sample: task(sample).get('phase') == 'paused')
+        go(.62)
+        wait(lambda sample: 'Replacement' in sample.get('response', ''))
+        send('stop')
+        wait(lambda sample: 'STOP requested' in sample.get('response', ''))
+    finally:
+        pause.unlink()
+    wait(lambda sample: task(sample).get('resume_ready') and 'Replacement paused' in task(sample).get('reason', ''))
+    send('resume')
+    wait(lambda sample: target(sample) == .62 and task(sample).get('phase') == 'running')
+    send('stop')
+    held = wait(lambda sample: task(sample).get('resume_ready') and 'STOP' in task(sample).get('reason', ''))
+    assert target(held) == .62 and held['drive']['stop_verified']
+    assert not held['global_plan'] and not held['local_plan']
+    send('cancel')
+    wait(lambda sample: sample.get('web_result') == 'canceled' and not task(sample))
 
 
 def main():
     mode = sys.argv[1]
-    if mode in ('kill', 'disconnect', 'hold-stop', 'hold-resume', 'hold-disconnect', 'manual'):
+    if mode in ('kill', 'disconnect', 'hold-stop', 'hold-resume', 'hold-disconnect', 'manual',
+                'replacement', 'cancel-retained'):
         websocket_task(mode)
         return
     monitor = RosMonitor()
@@ -234,9 +306,13 @@ def main():
             time.sleep(.8)
             owner.deadline = time.monotonic() + 1.
             control.submit(mode, {}, owner).result(2.)
+            if mode == 'stop':
+                stopped = wait_for(lambda: (monitor.snapshot().get('navigation_task') or {}).get('resume_ready'), 12.)
+                assert stopped and control.owner is owner
+                control.submit('cancel', {}, owner).result(2.)
             wait_for(lambda: not control.owner and control.last_result, 12.)
             assert control.last_result == 'canceled', control.last_result
-            print(f'PASS Web {mode} canceled native action', flush=True)
+            print(f'PASS Web {mode} verified and task explicitly canceled', flush=True)
     finally:
         monitor.close()
 

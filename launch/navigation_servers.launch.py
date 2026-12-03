@@ -52,6 +52,9 @@ def navigation_servers(context):
                 'default_nav_to_pose_bt_xml': LaunchConfiguration('nav_bt'),
                 'default_nav_through_poses_bt_xml': LaunchConfiguration('nav_through_bt'),
             })
+        if managed and name == 'waypoint_follower':
+            # A reported next index must confirm the previous waypoint succeeded.
+            overrides.append({'stop_on_failure': True})
         if managed:
             remappings = [*remappings, *[
                 (f'/{action}/_action/{endpoint}', f'/amr/native/{action}/_action/{endpoint}')

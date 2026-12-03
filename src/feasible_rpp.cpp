@@ -9,63 +9,105 @@
 #include "nav2_core/exceptions.hpp"
 #include "nav2_regulated_pure_pursuit_controller/regulated_pure_pursuit_controller.hpp"
 #include "pluginlib/class_list_macros.hpp"
+#include "tf2/utils.h"
 
 namespace my_amr
 {
 class FeasibleRpp : public nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
 {
 public:
+  void setPlan(const nav_msgs::msg::Path & path) override
+  {
+    final_heading_ = false;
+    RegulatedPurePursuitController::setPlan(path);
+  }
+
   geometry_msgs::msg::TwistStamped computeVelocityCommands(
     const geometry_msgs::msg::PoseStamped & pose, const geometry_msgs::msg::Twist & speed,
     nav2_core::GoalChecker * goal_checker) override
   {
-    auto command = RegulatedPurePursuitController::computeVelocityCommands(pose, speed, goal_checker);
+    geometry_msgs::msg::TwistStamped command;
+    command.header = pose.header;
+    bool final_heading = false;
+    {
+      std::lock_guard<std::mutex> parameters_lock(mutex_);
+      geometry_msgs::msg::Pose xy_tolerance;
+      geometry_msgs::msg::Twist velocity_tolerance;
+      if (use_rotate_to_heading_ && !global_plan_.poses.empty() && goal_checker &&
+        goal_checker->getTolerances(xy_tolerance, velocity_tolerance))
+      {
+        auto endpoint = global_plan_.poses.back();
+        endpoint.header = global_plan_.header;
+        endpoint.header.stamp = pose.header.stamp;
+        geometry_msgs::msg::PoseStamped goal;
+        if (!transformPose(pose.header.frame_id, endpoint, goal)) {
+          throw nav2_core::PlannerException("Cannot transform the AMR path endpoint");
+        }
+        const double distance = std::hypot(
+          goal.pose.position.x - pose.pose.position.x, goal.pose.position.y - pose.pose.position.y);
+        final_heading_ = final_heading_ || distance <= xy_tolerance.position.x;
+        final_heading = final_heading_;
+        if (final_heading) {
+          if (goal_checker->isGoalReached(pose.pose, goal.pose, speed)) {
+            return command;
+          }
+          const double delta = tf2::getYaw(goal.pose.orientation) - tf2::getYaw(pose.pose.orientation);
+          const double angle = std::atan2(std::sin(delta), std::cos(delta));
+          rotateToHeading(command.twist.linear.x, command.twist.angular.z, angle, speed);
+        }
+      }
+    }
+    if (!final_heading) {
+      command = RegulatedPurePursuitController::computeVelocityCommands(pose, speed, goal_checker);
+    }
 
     std::lock_guard<std::mutex> parameters_lock(mutex_);
-    std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> costmap_lock(*costmap_->getMutex());
     auto & linear = command.twist.linear.x;
     auto & angular = command.twist.angular.z;
     if (linear == 0.0 && angular == 0.0) {
       return command;
     }
+    const double original_linear = linear;
+    const double original_angular = angular;
 
-    // The bridge also reserves 1 RPM of straight-drive trim below the 15 RPM ceiling.
     constexpr double rpm_per_mps = 60.0 / (2.0 * 3.141592653589793 * 0.0435);
     constexpr double half_track = 0.150;
-    constexpr double reentry_rpm = 5.55;
-    const double left = (linear - angular * half_track) * rpm_per_mps;
-    const double right = (linear + angular * half_track) * rpm_per_mps;
-    const double min_rpm = std::min(std::abs(left), std::abs(right));
-    const double max_rpm = std::max(std::abs(left), std::abs(right));
-    const double wheel_ceiling = left > 0.0 && right > 0.0 ? 14.0 : 15.0;
-    if (min_rpm > 0.0 && min_rpm * std::min(1.0, wheel_ceiling / max_rpm) >= reentry_rpm) {
-      return command;
-    }
-
-    const double factor = min_rpm == 0.0 ?
-      std::numeric_limits<double>::infinity() : reentry_rpm / min_rpm;
-    const double linear_ceiling = std::min(0.05, desired_linear_vel_);
-    if (std::isfinite(factor) && factor * std::abs(linear) <= linear_ceiling &&
-      factor * std::abs(angular) <= rotate_to_heading_angular_vel_ &&
-      factor * max_rpm <= wheel_ceiling)
-    {
-      linear *= factor;
-      angular *= factor;
-    } else if (angular != 0.0) {
-      // Turn toward the carrot until its curvature admits a feasible arc.
-      linear = 0.0;
-      angular = std::copysign(rotate_to_heading_angular_vel_, angular);
+    constexpr double wheel_floor = 5.55 / rpm_per_mps;
+    if (linear == 0.0) {
+      // Preserve stock RPP rotation. Its output can be below the motor floor.
+      const double min_turn = wheel_floor / half_track;
+      if (rotate_to_heading_angular_vel_ < min_turn) {
+        throw nav2_core::PlannerException("AMR rotation speed is below the wheel floor");
+      }
+      angular = std::copysign(
+        std::clamp(std::abs(angular), min_turn, rotate_to_heading_angular_vel_), angular);
     } else {
-      throw nav2_core::PlannerException("RPP cannot meet the AMR wheel floor at this speed limit");
+      // Fit a feasible arc while keeping both wheels moving in the translation
+      // direction. Saturating steering avoids an extra in-place turn and STOP.
+      const double linear_ceiling = std::min(0.05, desired_linear_vel_);
+      if (linear_ceiling < wheel_floor) {
+        throw nav2_core::PlannerException("RPP cannot meet the AMR wheel floor at this speed limit");
+      }
+      const double speed_magnitude = std::clamp(std::abs(linear), wheel_floor, linear_ceiling);
+      // The bridge reserves 1 RPM of forward trim from the 15 RPM wheel ceiling.
+      const double wheel_ceiling = (linear > 0.0 ? 14.0 : 15.0) / rpm_per_mps;
+      const double steering_limit = std::min(
+        speed_magnitude - wheel_floor, wheel_ceiling - speed_magnitude) / half_track;
+      linear = std::copysign(speed_magnitude, linear);
+      angular = std::clamp(angular, -steering_limit, steering_limit);
     }
 
-    // Check the actual command with the stock RPP projection. Use its entire
-    // collision time horizon since this command may travel farther than the original.
-    if (isCollisionImminent(pose, linear, angular, std::numeric_limits<double>::infinity())) {
-      throw nav2_core::PlannerException("AMR feasible command detected collision ahead");
+    if (final_heading || linear != original_linear || angular != original_angular) {
+      std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> costmap_lock(*costmap_->getMutex());
+      if (isCollisionImminent(pose, linear, angular, std::numeric_limits<double>::infinity())) {
+        throw nav2_core::PlannerException("AMR feasible command detected collision ahead");
+      }
     }
     return command;
   }
+
+private:
+  bool final_heading_{false};
 };
 }  // namespace my_amr
 
