@@ -112,7 +112,7 @@ def velocity_library():
     return str(Path(get_package_prefix('my_amr')) / 'lib/libamr_take_velocity.so')
 
 
-def laptop_actions(settings, mode, rviz_file):
+def laptop_actions(settings, mode, rviz_file, *, native):
     actions = [
         include(SHARE / 'launch/rsp.launch.py', use_sim_time='false',
                 sim_mode='false', use_ros2_control='false'),
@@ -128,7 +128,8 @@ def laptop_actions(settings, mode, rviz_file):
                     autostart='True', use_composition='False', use_respawn='False'),
             include(SHARE / 'launch/navigation_servers.launch.py',
                     params_file=str(settings['nav2_params']), nav_bt=str(settings['nav_bt']),
-                    nav_through_bt=str(SHARE / 'config/navigate_through_amr_safe.xml')),
+                    nav_through_bt=str(SHARE / 'config/navigate_through_amr_safe.xml'),
+                    managed_actions='true' if native else 'false'),
         ])
     elif mode == 'mapping':
         actions.append(include(
@@ -214,7 +215,7 @@ def launch_description(role, default_mode):
             if role == 'laptop':
                 rviz_config = (argument('rviz_config') or settings.get('rviz_config', 'default')
                                if argument('rviz') == 'true' else None)
-                actions.extend(laptop_actions(settings, mode, rviz_config))
+                actions.extend(laptop_actions(settings, mode, rviz_config, native=native))
                 if mode == 'navigation':
                     web = argument('web_control') == 'true'
                     if native:
@@ -225,6 +226,8 @@ def launch_description(role, default_mode):
                                '--amcl-tolerance', str(amcl['transform_tolerance'])]
                         if web:
                             cmd.append('--web-control')
+                        if rviz_config and not web:
+                            cmd.append('--rviz-owner')
                         if stationary:
                             cmd.append('--stationary-only')
                         actions.append(ExecuteProcess(cmd=cmd, name='navigation_velocity', output='full'))

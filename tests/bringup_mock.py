@@ -42,7 +42,11 @@ import tty
 
 import yaml
 
-WAYPOINT_SCENARIOS = ('waypoint-scan', 'waypoint-loss', 'waypoint-link', 'waypoint-estop')
+WAYPOINT_SCENARIOS = ('waypoint-scan', 'waypoint-loss', 'waypoint-link', 'waypoint-estop',
+                      'waypoint-resume')
+WEB_SCENARIOS = ('web', 'web-scan', 'web-resume')
+FEEDBACK_FAULTS = ('pause-odom', 'pause-tf', 'invalid-scan')
+PATH_SCENARIOS = ('path-yaw90', 'path-yaw180')
 
 
 def fake_lidar():
@@ -59,15 +63,17 @@ def fake_lidar():
     room_end = float(os.environ["AMR_MOCK_ROOM_END"])
     obstacle = Path(os.environ["AMR_MOCK_OBSTACLE"])
     stale_file = Path(os.environ['AMR_MOCK_STALE_SCAN'])
+    invalid_scan = Path(os.environ['AMR_MOCK_INVALID_SCAN'])
     odometry = None
     initialized = False
+    scan_count = 0
 
     def odom(message):
         nonlocal odometry
         odometry = message
 
     def publish():
-        nonlocal initialized
+        nonlocal initialized, scan_count
         stale = stale_file.exists()
         if odometry is None or (Path(os.environ['AMR_MOCK_PAUSE_SCAN']).exists() and not stale):
             return
@@ -82,16 +88,19 @@ def fake_lidar():
         message.angle_increment = math.pi / 180
         message.time_increment, message.scan_time = .129 / 360, .129
         message.range_min, message.range_max = .15, 8.
-        obstructed = obstacle.exists()
+        obstacle_kind = obstacle.read_text().strip() if obstacle.exists() else None
+        scan_count += 1
         for i in range(361):
             angle = message.angle_min + i * message.angle_increment + yaw
             dx, dy = math.cos(angle), math.sin(angle)
             rx = ((room_end if dx > 0 else -1.95) - x) / dx if abs(dx) > 1e-7 else 8.
             ry = ((1.95 if dy > 0 else -1.95) - y) / dy if abs(dy) > 1e-7 else 8.
             distance = min(rx, ry, 8.)
-            if obstructed:
+            if obstacle_kind is not None:
                 # Ray-circle intersection for an obstacle absent from the saved map.
-                cx, cy = 1.75 - x, .30 - y
+                jitter = .018 if scan_count % 2 == 0 else -.018
+                obstacle_y = jitter if obstacle_kind == 'symmetric' else .30
+                cx, cy = 1.75 - x, obstacle_y - y
                 projection = cx * dx + cy * dy
                 discriminant = .24**2 - (cx*cx + cy*cy - projection**2)
                 if discriminant >= 0 and projection > 0:
@@ -99,6 +108,8 @@ def fake_lidar():
             message.ranges.append(distance)
         if stale:
             message.header.stamp = rclpy.time.Time(nanoseconds=time.time_ns() - 504_300_000).to_msg()
+        if invalid_scan.exists():
+            message.range_min, message.range_max = 0., 5.40200557997217e-42
         scan.publish(message)
         if stale:
             stale_file.unlink()
@@ -226,14 +237,14 @@ def run(args):
     robot = laptop = None
     goal_node = paused_amcl = None
     web_process = None
-    width = 240 if args.scenario in ('long', 'replan') else 80
+    width = 240 if args.scenario in ('long', 'replan', *PATH_SCENARIOS) else 80
     try:
         env = dict(os.environ, AMR_MOCK_PAUSE_SCAN=str(directory / 'pause-scan'),
                    AMR_MOCK_START_POSE=str(directory / 'start-pose'),
-                   AMR_MOCK_INVALID_ODOM=str(directory / 'invalid-odom'),
                    AMR_MOCK_STALE_SCAN=str(directory / 'stale-scan'),
                    AMR_MOCK_ROOM_END=str(width * .05 - 2.05),
-                   AMR_MOCK_OBSTACLE=str(directory / 'obstacle'))
+                   AMR_MOCK_OBSTACLE=str(directory / 'obstacle'),
+                   AMR_MOCK_INVALID_SCAN=str(directory / 'invalid-scan'))
         # Keep ROS domains and local activation sockets independent of live bringup.
         runtime = directory / 'runtime'
         runtime.mkdir(mode=0o700)
@@ -243,18 +254,21 @@ def run(args):
             f"settings.runtime_dir = lambda: Path({str(runtime)!r})\n")
         if args.scenario == 'recovery':
             test_setup += (
-                "from nav_msgs.msg import Odometry\nfrom rclpy.publisher import Publisher\n"
-                f"invalid = Path({env['AMR_MOCK_INVALID_ODOM']!r})\n"
-                "original = Publisher.publish\n"
-                "def publish(self, msg):\n"
-                "    if isinstance(msg, Odometry) and invalid.exists():\n"
-                "        invalid.unlink()\n"
-                "        msg.pose.pose.orientation.w = 0.0\n"
-                "        msg.pose.pose.orientation.z = 0.0\n"
-                "    return original(self, msg)\n"
-                "Publisher.publish = publish\n"
+                "from nav_msgs.msg import Odometry\n"
+                "from rclpy.publisher import Publisher\n"
+                "from tf2_msgs.msg import TFMessage\n"
+                f"pause_odom = Path({str(directory / 'pause-odom')!r})\n"
+                f"pause_tf = Path({str(directory / 'pause-tf')!r})\n"
+                "previous_publish = Publisher.publish\n"
+                "def filtered_publish(self, msg):\n"
+                "    if isinstance(msg, Odometry) and pause_odom.exists(): return\n"
+                "    if isinstance(msg, TFMessage) and pause_tf.exists() and any(\n"
+                "        t.header.frame_id == 'odom' and t.child_frame_id == 'base_link'\n"
+                "        for t in msg.transforms): return\n"
+                "    return previous_publish(self, msg)\n"
+                "Publisher.publish = filtered_publish\n"
             )
-        monitored = args.scenario in (*WAYPOINT_SCENARIOS, 'web-scan')
+        monitored = args.scenario in (*WAYPOINT_SCENARIOS[:-1], 'web-scan')
         if monitored:
             test_setup += (
                 "import amr_navigation_link\n"
@@ -301,7 +315,9 @@ def run(args):
         if legacy:
             common.append('legacy_navigation:=true')
         nav_args = [f'nav2_params:={args.nav2_params}'] if args.nav2_params else []
-        if args.scenario in ('web', 'web-scan'):
+        if args.nav_bt:
+            nav_args.append(f'nav_bt:={args.nav_bt}')
+        if args.scenario in WEB_SCENARIOS:
             nav_args.append('web_control:=true')
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
         pi_args = ['stationary_only:=true'] if args.stationary_only and not legacy else []
@@ -397,9 +413,10 @@ def run(args):
         def assert_ready():
             assert robot.poll() is None and laptop.poll() is None
 
-        if args.scenario in ('recovery', *WAYPOINT_SCENARIOS, 'web-scan'):
+        if not legacy:
             from rclpy.qos import qos_profile_action_status_default
             from std_msgs.msg import String
+            from std_srvs.srv import Trigger
 
             readiness = {}
             def status(message):
@@ -413,6 +430,22 @@ def run(args):
                     rclpy.spin_once(goal_node, timeout_sec=.05)
                 assert predicate(), dict(readiness)
 
+            resume_client = goal_node.create_client(Trigger, '/amr/resume_navigation')
+
+            def retained():
+                return readiness.get('task') or {}
+
+            def resume_task():
+                observed(lambda: retained().get('resume_ready'))
+                outcome = response(resume_client.call_async(Trigger.Request()), 3.)
+                assert outcome.success, outcome.message
+
+            def idle_ready():
+                after = time.monotonic_ns()
+                observed(lambda: readiness.get('sent_monotonic_ns', 0) > after
+                         and readiness.get('ready') and not retained()
+                         and readiness.get('drive', {}).get('stop_verified'))
+
             def new_motion(x):
                 count = uart.commands['V']
                 handle = send_goal(x)
@@ -424,9 +457,10 @@ def run(args):
                 response(handle.cancel_goal_async(), 3.)
                 result(handle, GoalStatus.STATUS_CANCELED)
                 verified_stop()
-                observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
+                idle_ready()
 
-            observed(lambda: readiness.get('ready'))
+            if args.scenario != 'idle-lidar-loss':
+                observed(lambda: readiness.get('ready'))
         if args.scenario in WAYPOINT_SCENARIOS:
             waypoints = ActionClient(goal_node, FollowWaypoints, '/follow_waypoints')
             assert waypoints.wait_for_server(5.)
@@ -434,6 +468,7 @@ def run(args):
             stale_sample = Path(env['AMR_MOCK_STALE_SCAN'])
 
             def send_waypoints(xs):
+                idle_ready()
                 route = FollowWaypoints.Goal()
                 for x in xs:
                     pose = NavigateToPose.Goal().pose
@@ -451,7 +486,7 @@ def run(args):
                 scan_pause.touch()
                 stale_sample.touch()
                 observed(lambda: (not readiness.get('ready')
-                                  and readiness.get('reason', '').startswith('LiDAR hold')), 3.)
+                                  and retained().get('phase') == 'paused'), 3.)
                 verified_stop()
                 return uart.commands['V']
 
@@ -478,17 +513,27 @@ def run(args):
                     assert uart.commands['V'] == count
                     print('PASS native Cancel during LiDAR hold, no motion replay after fresh scan', flush=True)
 
-                elif args.scenario == 'waypoint-loss':
-                    goal = send_waypoints((.60, .10, -.35))
-                    count = interrupt()
-                    time.sleep(1.15)
-                    assert uart.commands['V'] == count
-                    scan_pause.unlink()
-                    assert response(goal.get_result_async(), 10.).status in (
-                        GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
-                    observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
-                    assert uart.commands['V'] == count
-                    print('PASS sustained LiDAR loss retires original FollowWaypoints', flush=True)
+                elif args.scenario in ('waypoint-loss', 'waypoint-resume'):
+                    goal = send_waypoints((.38, .73, 1.10))
+                    pending = goal.get_result_async()
+                    gaps = (.20, 3.20) if args.scenario == 'waypoint-resume' else (1.20,)
+                    for index, gap in enumerate(gaps):
+                        observed(lambda: retained().get('waypoint', 0) >= index + 1, 22.)
+                        count = interrupt()
+                        waypoint = retained()['waypoint']
+                        time.sleep(gap)
+                        scan_pause.unlink()
+                        observed(lambda: retained().get('resume_ready'))
+                        assert not pending.done()
+                        assert retained()['native_status'] in ('canceled', 'aborted')
+                        assert retained()['waypoint'] == waypoint
+                        assert uart.commands['V'] == count
+                        resume_task()
+                        observed(lambda: uart.commands['V'] > count)
+                    outcome = response(pending, 45.)
+                    assert outcome.status == GoalStatus.STATUS_SUCCEEDED and not outcome.result.missed_waypoints
+                    verified_stop()
+                    print(f'PASS three retained waypoints after manual Resume, gaps={gaps}', flush=True)
 
                 elif args.scenario == 'waypoint-link':
                     goal = send_waypoints((.65, .20, -.25))
@@ -521,56 +566,61 @@ def run(args):
             finally:
                 scan_pause.unlink(missing_ok=True)
         elif args.scenario == 'recovery':
-            old = new_motion(1.15)
-            replacement = send_goal(.55)
-            assert replacement.accepted
-            result(replacement, GoalStatus.STATUS_SUCCEEDED)
-            assert response(old.get_result_async(), 3.).status in (
-                GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
-            verified_stop()
-            print('PASS native preemption during motion', flush=True)
-            retire(new_motion(1.15))
-            print('PASS explicit cancel and new Goal intake', flush=True)
-
-            scan_pause = Path(env['AMR_MOCK_PAUSE_SCAN'])
-            invalid_odom = Path(env['AMR_MOCK_INVALID_ODOM'])
-            amcl = int(re.search(r'\[amcl-\d+\]: process started with pid \[(\d+)\]',
-                                 laptop_log.read_text()).group(1))
-            for case in ('scan transient >500 ms', 'scan gap >3 s', 'one invalid odometry',
-                         'temporary map TF loss', 'command source loss'):
-                target = -1.15 if case == 'one invalid odometry' else 1.15
-                goal = new_motion(target)
+            for case in ('pause-scan', *FEEDBACK_FAULTS):
+                goal = new_motion(.95)
                 pending = goal.get_result_async()
-                pause_pid = None
-                if case.startswith('scan'):
-                    scan_pause.touch()
-                elif case == 'one invalid odometry':
-                    invalid_odom.touch()
-                    wait_for(lambda: not invalid_odom.exists(), 2., 'Invalid odometry was not injected')
-                else:
-                    pause_pid = amcl if case.startswith('temporary') else gate_pid
-                    os.kill(pause_pid, signal.SIGSTOP)
+                injected = directory / case
                 try:
-                    if case != 'command source loss':
-                        observed(lambda: readiness.get('ready') is False, 6.)
+                    injected.touch()
+                    observed(lambda: retained().get('phase') == 'paused')
                     verified_stop()
                     count = uart.commands['V']
-                    if case == 'scan gap >3 s':
-                        time.sleep(3.2)
-                    if case == 'command source loss':
-                        time.sleep(.50)
-                        assert time.monotonic_ns() - readiness['sent_monotonic_ns'] > 400_000_000
-                    assert uart.commands['V'] == count
+                    assert not pending.done()
+                    assert not response(resume_client.call_async(Trigger.Request()), 3.).success
                 finally:
-                    scan_pause.unlink(missing_ok=True)
-                    if pause_pid:
-                        os.kill(pause_pid, signal.SIGCONT)
-                assert response(pending, 8.).status in (GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
-                observed(lambda: readiness.get('ready') and readiness['drive']['stop_verified'])
+                    injected.unlink(missing_ok=True)
+                observed(lambda: retained().get('resume_ready'))
                 assert uart.commands['V'] == count
-                retire(new_motion(target))
-                assert_ready()
-                print(f'PASS {case}: STOP, no replay, new Goal moves in same bringup', flush=True)
+                resume_task()
+                observed(lambda: uart.commands['V'] > count)
+                if case == 'pause-scan':
+                    result(goal, GoalStatus.STATUS_SUCCEEDED)
+                    # Drive future cases away from the completed pose.
+                    idle_ready()
+                    result(send_goal(-.05), GoalStatus.STATUS_SUCCEEDED, 55.)
+                    verified_stop()
+                else:
+                    retire(goal)
+                idle_ready()
+                print(f'PASS {case}: verified STOP and explicit Resume', flush=True)
+            goal = new_motion(.95)
+            pending = goal.get_result_async()
+            (directory / 'pause-scan').touch()
+            observed(lambda: retained().get('phase') == 'paused')
+            verified_stop()
+            count = uart.commands['V']
+            stop_client = goal_node.create_client(Trigger, '/amr/stop_navigation')
+            assert response(stop_client.call_async(Trigger.Request()), 3.).success
+            (directory / 'pause-scan').unlink()
+            assert response(pending, 8.).status == GoalStatus.STATUS_ABORTED
+            idle_ready()
+            assert uart.commands['V'] == count
+            print('PASS STOP discards a retained task', flush=True)
+            start = len(uart.velocities)
+            goal = send_goal(-.80)
+            assert goal.accepted
+            observed(lambda: any(left * right < 0 for left, right in uart.velocities[start:]))
+            (directory / 'pause-scan').touch()
+            observed(lambda: retained().get('phase') == 'paused')
+            verified_stop()
+            count = uart.commands['V']
+            (directory / 'pause-scan').unlink()
+            observed(lambda: retained().get('resume_ready'))
+            assert uart.commands['V'] == count
+            resume_task()
+            observed(lambda: uart.commands['V'] > count)
+            retire(goal)
+            print('PASS scan interruption during rotation', flush=True)
         elif args.scenario == 'multi':
             if args.rviz:
                 rviz_pid = re.search(r'\[rviz2-\d+\]: process started with pid \[(\d+)\]',
@@ -589,26 +639,36 @@ def run(args):
                 result(send_goal(.28), GoalStatus.STATUS_SUCCEEDED)
                 assert uart.commands['ARM_CONT'] > 0 and uart.commands['V'] > 0
             verified_stop()
+            if not legacy:
+                idle_ready()
             print('PASS Goal A SUCCEEDED and verified STOP', flush=True)
             # The wall in the synthetic map is lethal. The abort must leave the grant healthy.
             result(send_goal(1.975, 0.), GoalStatus.STATUS_ABORTED)
             verified_stop()
+            if not legacy:
+                idle_ready()
             assert not log_has(laptop_log, 'Activation stopped')
             velocity = uart.commands['V']
             result(send_goal(.54), GoalStatus.STATUS_SUCCEEDED)
             verified_stop()
             assert uart.commands['V'] > velocity
+            if not legacy:
+                idle_ready()
             print('PASS Goal B SUCCEEDED and verified STOP', flush=True)
             velocity = len(uart.velocities)
             # B stops close to x=.42 inside Nav2's XY tolerance. C turns in place.
             result(send_goal(.43, 0., math.pi / 2), GoalStatus.STATUS_SUCCEEDED)
             verified_stop()
             assert any(left * right < 0 for left, right in uart.velocities[velocity:])
+            if not legacy:
+                idle_ready()
             print('PASS Goal C turned, SUCCEEDED and verified STOP', flush=True)
             for index in range(7):
                 yaw = math.pi / 3 if index % 2 == 0 else math.pi / 2
                 result(send_goal(.43, 0., yaw), GoalStatus.STATUS_SUCCEEDED)
                 verified_stop()
+                if not legacy:
+                    idle_ready()
             print('PASS ten successful native Goals in the same launch', flush=True)
             waypoints = ActionClient(goal_node, FollowWaypoints, '/follow_waypoints')
             assert waypoints.wait_for_server(5.)
@@ -628,16 +688,17 @@ def run(args):
             print('PASS standard FollowWaypoints with three points', flush=True)
             stop(laptop)
             assert robot.poll() is None
-        elif args.scenario in ('web', 'web-scan'):
+        elif args.scenario in WEB_SCENARIOS:
             rejected = send_goal(.8)
-            assert response(rejected.get_result_async(), 8.).status == GoalStatus.STATUS_CANCELED
+            if rejected.accepted:
+                assert response(rejected.get_result_async(), 8.).status == GoalStatus.STATUS_ABORTED
             assert uart.commands['V'] == 0
             web_env = dict(os.environ)
             web_env['PYTHONPATH'] = str(args.dashboard / 'backend')
             python = args.dashboard / 'backend/.venv/bin/python'
             runner = Path(__file__).with_name('ros_web_client.py')
 
-            if args.scenario == 'web-scan':
+            if args.scenario in ('web-scan', 'web-resume'):
                 web_env.update({key: env[key] for key in ('AMR_MOCK_PAUSE_SCAN', 'AMR_MOCK_STALE_SCAN')})
 
             def web_task(kind):
@@ -645,7 +706,19 @@ def run(args):
                     return subprocess.Popen([python, runner, kind], env=web_env,
                                             stdout=trace, stderr=subprocess.STDOUT)
 
-            if args.scenario == 'web-scan':
+            if args.scenario == 'web-resume':
+                web_process = web_task('hold-resume')
+                assert web_process.wait(60.) == 0
+                verified_stop()
+                print('PASS authenticated Web Resume without E-stop contact', flush=True)
+                web_process = web_task('hold-disconnect')
+                assert web_process.wait(40.) == 0
+                verified_stop()
+                count = uart.commands['V']
+                time.sleep(1.)
+                assert uart.commands['V'] == count
+                print('PASS authenticated WebSocket disconnect while paused', flush=True)
+            elif args.scenario == 'web-scan':
                 web_process = web_task('hold-stop')
                 assert web_process.wait(40.) == 0
                 assert uart.commands['V'] > 0
@@ -687,20 +760,27 @@ def run(args):
                        for left, right in uart.velocities)
             assert not log_has(robot_log, 'LOW_SPEED_INHIBITED')
             print('PASS curved route with feasible asymmetric wheel speeds', flush=True)
-        elif args.scenario == 'through':
-            through = ActionClient(goal_node, NavigateThroughPoses, '/navigate_through_poses')
-            assert through.wait_for_server(5.)
-            request = NavigateThroughPoses.Goal()
-            for x in (.38, .70):
+        elif args.scenario in ('through', 'waypoints'):
+            kind, name = (NavigateThroughPoses, '/navigate_through_poses') if args.scenario == 'through' else (
+                FollowWaypoints, '/follow_waypoints')
+            route_client = ActionClient(goal_node, kind, name)
+            assert route_client.wait_for_server(5.)
+            request = kind.Goal()
+            for x in (.23, .42, .65):
                 pose = NavigateToPose.Goal().pose
                 pose.header.frame_id = 'map'
                 pose.pose.position.x = x
                 pose.pose.orientation.w = 1.
                 request.poses.append(pose)
-            result(response(through.send_goal_async(request), 3.),
-                   GoalStatus.STATUS_SUCCEEDED, 50.)
+            started = time.monotonic()
+            handle = response(route_client.send_goal_async(request), 3.)
+            assert handle.accepted
+            outcome = response(handle.get_result_async(), 50.)
+            assert outcome.status == GoalStatus.STATUS_SUCCEEDED
+            if kind == FollowWaypoints:
+                assert not outcome.result.missed_waypoints
             verified_stop()
-            print('PASS standard NavigateThroughPoses', flush=True)
+            print(f'PASS {name} three points in {time.monotonic() - started:.2f} s', flush=True)
 
         elif args.scenario == 'lifecycle-inactive':
             from nav2_msgs.srv import ManageLifecycleNodes
@@ -731,6 +811,82 @@ def run(args):
             assert elapsed > 120.
             verified_stop()
             print(f'PASS native Goal ran for {elapsed:.1f} s and verified STOP', flush=True)
+        elif args.scenario in PATH_SCENARIOS:
+            from nav_msgs.msg import Path as NavPath
+            from nav2_msgs.msg import Costmap
+            from rclpy.qos import qos_profile_sensor_data
+
+            angle = math.pi / 2 if args.scenario == 'path-yaw90' else math.pi
+            result(send_goal(0., yaw=angle), GoalStatus.STATUS_SUCCEEDED, 35.)
+            verified_stop()
+            idle_ready()
+
+            plans, costmaps, clearance = [], [], []
+            stopping = []
+            last_state = None
+            def check_path(plan, costmap):
+                meta, origin = costmap.metadata, costmap.metadata.origin.position
+                occupied = []
+                for item in plan.poses:
+                    point = item.pose.position
+                    column = math.floor((point.x - origin.x) / meta.resolution)
+                    row = math.floor((point.y - origin.y) / meta.resolution)
+                    if 0 <= column < meta.size_x and 0 <= row < meta.size_y:
+                        if costmap.data[row * meta.size_x + column] in (253, 254):
+                            occupied.append((round(point.x, 2), round(point.y, 2)))
+                return occupied
+
+            def plan_received(plan):
+                if plans:
+                    clearance.append([check_path(plans[-1], costmap) for costmap in costmaps[-3:]])
+                plans.append(plan)
+
+            goal_node.create_subscription(NavPath, '/plan', plan_received, 10)
+            goal_node.create_subscription(Costmap, '/global_costmap/costmap_raw',
+                                          costmaps.append, qos_profile_sensor_data)
+
+            def drive_state(message):
+                nonlocal last_state
+                drive = json.loads(message.data).get('drive', {})
+                state = drive.get('state')
+                if state == 'STOPPING' and state != last_state:
+                    stopping.append(drive.get('stop_reason'))
+                last_state = state
+
+            goal_node.create_subscription(String, '/amr/navigation_state', drive_state,
+                                          qos_profile_action_status_default)
+            (directory / 'obstacle').write_text('symmetric')
+            # Let both costmaps receive the obstacle before recording a plan.
+            time.sleep(2.)
+            started = time.monotonic()
+            rpm_start = len(uart.velocities)
+            goal = send_goal(2.70)
+            result(goal, GoalStatus.STATUS_SUCCEEDED, 110.)
+            idle_ready()
+
+            sides, side_switch_clearance = [], []
+            for index, plan in enumerate(plans):
+                at_obstacle = min(plan.poses, key=lambda p: abs(p.pose.position.x - 1.75))
+                if abs(at_obstacle.pose.position.x - 1.75) < .12:
+                    side = at_obstacle.pose.position.y
+                    side = 1 if side > .28 else -1 if side < -.28 else 0
+                    if sides and sides[-1] != side:
+                        side_switch_clearance.append(clearance[index - 1])
+                    sides.append(side)
+            rotations = [1 if right > left else -1 for left, right in uart.velocities[rpm_start:]
+                         if left * right < 0]
+            switches = sum(a != b for a, b in zip(sides, sides[1:]))
+            reversals = sum(a != b for a, b in zip(rotations, rotations[1:]))
+            print(json.dumps(dict(scenario=args.scenario, action='succeeded',
+                                  elapsed_s=round(time.monotonic() - started, 2),
+                                  plans=len(plans), sides=sides, changes_of_side=switches,
+                                  rotation_reversals=reversals, stopping=stopping,
+                                  blocked_previous_cells=clearance)), flush=True)
+            assert sides and all(sides)
+            if not args.nav_bt:
+                assert len(plans) <= 4 and reversals <= 3
+                assert all(any(blocked) for blocked in side_switch_clearance), (
+                    'A detour switched sides without occupied cells on the previous path')
         elif args.scenario == 'replan':
             from nav_msgs.msg import Path as NavPath
 
@@ -747,6 +903,7 @@ def run(args):
             Path(env['AMR_MOCK_OBSTACLE']).touch()
             outcome = response(goal.get_result_async(), 110.)
             detour = min(p.pose.position.y for plan in paths for p in plan.poses)
+            print(f'Obstacle introduced: {len(paths)} plans, detour y={detour:.2f} m', flush=True)
             assert detour < -.20, f'No detour in published plans, min y={detour:.2f} m'
             assert outcome.status == GoalStatus.STATUS_SUCCEEDED, (
                 f'Goal completed with status {outcome.status}, planned detour={detour:.2f} m')
@@ -864,14 +1021,15 @@ if __name__ == '__main__':
                             default=Path('~/dev_ws/install/setup.bash').expanduser())
         parser.add_argument('--rviz', action='store_true')
         parser.add_argument('--nav2-params', type=Path)
+        parser.add_argument('--nav-bt', type=Path)
         parser.add_argument('--dashboard', type=Path,
                             default=Path('~/Projects/PBL4_Dashboard').expanduser())
         parser.add_argument('--startup-only', action='store_true')
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
-                                     'idle-lidar-loss', 'long', 'idle', 'through', 'curve', 'replan',
-                                     'lifecycle-inactive', 'web', 'recovery', *WAYPOINT_SCENARIOS, 'web-scan',
+                                     'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
+                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),

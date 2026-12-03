@@ -33,12 +33,14 @@ def websocket_task(mode):
                 for _ in range(100):
                     sample = socket.receive_json()
                     if (sample.get('ready') and sample.get('web_control')
+                            and sample.get('map_revision') is not None
                             and sample.get('drive', {}).get('stop_verified')):
                         break
                 else:
                     raise RuntimeError('WebSocket never reached verified READY')
+                target = .35 if mode == 'hold-disconnect' else 1.55
                 socket.send_json({'type': 'navigate', 'csrf': csrf,
-                                  'pose': dict(x=1.55, y=0., yaw=0.)})
+                                  'pose': dict(x=target, y=0., yaw=0.)})
                 for _ in range(80):
                     sample = socket.receive_json()
                     assert 'error' not in sample, sample
@@ -47,28 +49,48 @@ def websocket_task(mode):
                     socket.send_json({'type': 'keepalive', 'csrf': csrf})
                 else:
                     raise RuntimeError('Authenticated WebSocket Goal did not move')
-                if mode == 'hold-stop':
+                if mode in ('hold-stop', 'hold-resume', 'hold-disconnect'):
                     pause = Path(os.environ['AMR_MOCK_PAUSE_SCAN'])
                     try:
                         pause.touch()
                         Path(os.environ['AMR_MOCK_STALE_SCAN']).touch()
                         for _ in range(20):
                             sample = socket.receive_json()
-                            if sample.get('reason', '').startswith('LiDAR hold') and not sample['ready']:
+                            if (sample.get('navigation_task') or {}).get('phase') == 'paused':
                                 break
                             socket.send_json({'type': 'keepalive', 'csrf': csrf})
                         else:
                             raise RuntimeError('Dashboard did not report the LiDAR hold')
-                        socket.send_json({'type': 'stop', 'csrf': csrf})
-                        for _ in range(20):
-                            sample = socket.receive_json()
-                            if 'response' in sample:
-                                break
-                            assert 'error' not in sample, sample
-                        else:
-                            raise RuntimeError('Dashboard STOP was not acknowledged')
+                        if mode == 'hold-stop':
+                            socket.send_json({'type': 'stop', 'csrf': csrf})
+                            for _ in range(20):
+                                sample = socket.receive_json()
+                                if 'response' in sample:
+                                    break
+                                assert 'error' not in sample, sample
+                            else:
+                                raise RuntimeError('Dashboard STOP was not acknowledged')
                     finally:
                         pause.unlink(missing_ok=True)
+                    if mode == 'hold-resume':
+                        for _ in range(40):
+                            sample = socket.receive_json()
+                            if (sample.get('navigation_task') or {}).get('resume_ready'):
+                                assert sample['state'] == 'PAUSED'
+                                assert sample['drive']['stop_verified']
+                                break
+                            socket.send_json({'type': 'keepalive', 'csrf': csrf})
+                        else:
+                            raise RuntimeError('Dashboard did not offer Resume')
+                        socket.send_json({'type': 'resume', 'csrf': csrf})
+                        for _ in range(230):
+                            sample = socket.receive_json()
+                            assert 'error' not in sample, sample
+                            if sample.get('web_result') == 'succeeded' and sample['drive']['stop_verified']:
+                                print('PASS authenticated WebSocket Resume and Goal succeeded', flush=True)
+                                return
+                            socket.send_json({'type': 'keepalive', 'csrf': csrf})
+                        raise RuntimeError('Resumed WebSocket Goal did not complete')
                 if mode == 'kill':
                     while True:
                         socket.receive_json()
@@ -76,7 +98,7 @@ def websocket_task(mode):
             deadline = time.monotonic() + 8.
             while time.monotonic() < deadline:
                 snapshot = app.state.ros.snapshot()
-                if snapshot.get('web_result') == 'canceled' and snapshot.get('drive', {}).get('stop_verified'):
+                if snapshot.get('web_result') in ('canceled', 'aborted') and snapshot.get('drive', {}).get('stop_verified'):
                     print(f'PASS authenticated WebSocket {mode} canceled and verified STOP', flush=True)
                     return
                 time.sleep(.05)
@@ -85,7 +107,7 @@ def websocket_task(mode):
 
 def main():
     mode = sys.argv[1]
-    if mode in ('kill', 'disconnect', 'hold-stop'):
+    if mode in ('kill', 'disconnect', 'hold-stop', 'hold-resume', 'hold-disconnect'):
         websocket_task(mode)
         return
     monitor = RosMonitor()
@@ -107,6 +129,7 @@ def main():
                  and monitor.snapshot().get('drive', {}).get('stop_verified'), 20.)
         control = monitor.control
         if mode == 'route':
+            wait_for(control.parameters.service_is_ready, 6.)
             try:
                 control.submit('speed', {'value': .1}, owner).result(2.)
             except ValueError:
@@ -115,13 +138,16 @@ def main():
                 raise AssertionError('Excessive speed accepted')
             control.submit('speed', {'value': .045}, owner).result(2.)
             wait_for(lambda: control.speed == .045, 3.)
+            control.submit('speed', {'value': .05}, owner).result(2.)
+            wait_for(lambda: control.speed == .05, 3.)
             control.submit('pose', {'pose': dict(x=0., y=0., yaw=0.)}, owner).result(2.)
             time.sleep(.25)
             route = [dict(x=x, y=0., yaw=0.) for x in (.23, .42, .65)]
+            started = time.monotonic()
             control.submit('route', {'poses': route}, owner).result(2.)
             wait_for(lambda: not control.owner and control.last_result, 40.)
             assert control.last_result == 'succeeded', control.last_result
-            print('PASS native Web route and speed', flush=True)
+            print(f'PASS native Web route and speed in {time.monotonic() - started:.2f} s', flush=True)
         else:
             control.submit('navigate', {'pose': dict(x=1.55, y=0., yaw=0.)}, owner).result(2.)
             print('Web Goal submitted', flush=True)

@@ -394,3 +394,106 @@ Pre-edit local bundles and the original YAML and backup are in
 STOP before restoring both Pi source directories. The Pi overlay build
 uses `--cmake-args -DAMR_BUILD_NAV_CONTROLLER=OFF` since the controller
 runs on the Laptop. Rebuild the Laptop overlay and Dashboard separately.
+
+## Navigation pause, resume and global path stability
+
+Baseline revisions are `my_amr` `334fd34`, `ESP32_AMR` `b206f55` and
+Dashboard `a9d8993`. The physical setup uses Pi4 `192.168.1.11`, Laptop
+`192.168.1.9` and ROS domain 42.
+
+### Findings from the robot logs
+
+| Run | Evidence and conclusion |
+| --- | --- |
+| Waypoint and stale scan | The reported 504.3 ms measurement exceeded the 500 ms gate. Without a monitored E-stop, the previous gate retired the task on feedback expiry. A Laptop replay log shows scan and AMCL localization at 524.4 ms, followed by the bridge requesting cancellation of both the native waypoint root and its pose child. |
+| Web route | Pi reported `NAVIGATION_FEEDBACK_EXPIRED` and temporarily lost command authorization. The matching Laptop log at Unix time 1796236554.944 records loss of bridge authorization and cancellation of `NavigateThroughPoses` and `FollowPath`. The old Pi report omits the deadline's source and the Laptop log has no matching per-sensor expiry. Scan, odometry and the corresponding TF freshness remain possible causes for this event. |
+| RViz goal | The Laptop log at Unix times 1796237175.742 and 1796237406.322 records stale scan and AMCL localization at 509.8 and 516.4 ms followed immediately by `NavigateToPose` cancellation. Logged DDS delivery for the failing scans was close to 0 ms. Several other RViz cancellations only show a bridge authorization interruption, so their upstream cause remains open. |
+| LiDAR startup | Pi logs show `80008002` on two startup attempts, an empty scan mode with 0 kHz and 0 m on another, and a failed forced scan mode. A subsequent startup reported Sensitivity, 8 kHz and a 12 m maximum. The gate rejects invalid scan metadata and samples without usable returns and reports the actual range metadata. |
+| Direction changes | The Web trace records repeated `DIRECTION_OR_DRIVEN_WHEEL_CHANGE` stops and no corresponding low-speed inhibit, UART operational error or hardware/control fault. Laptop logs show paths delivered to the controller about once per second. The captures lack synchronized plan geometry, carrot and pose samples, so they cannot identify whether NavFn switched sides, AMCL shifted, costmap changed or Feasible RPP toggled on the real robot. |
+
+### Implementation and acceptance boundary
+
+- The Pi stops at its existing feedback deadline and reports the expiry.
+  The Laptop also issues neutral on feedback loss and retains the operator
+  task. Browser and RViz continue to receive the task outcome. The live
+  navigation report separately identifies the native action status and
+  the current waypoint. Resume after a native cancellation uses a new
+  native goal ID and the first unfinished waypoint.
+- The gate requires verified stationary encoder and motor STOP, fresh scan,
+  odometry and TF, distinct recovering scan samples and fresh local/global
+  costmap updates before offering Resume. The Pi retains UART STOP and
+  rejects old motion at its existing source cutoff.
+- With a healthy monitored E-stop, a LiDAR gap shorter than one second can
+  continue on the same executing native action. The overall automatic
+  eligibility window is three seconds, with a fresh controller command
+  after recovery and the same action ownership. The task remains paused
+  after that window until explicitly resumed. With the current unmonitored
+  E-stop, all feedback recovery requires explicit Resume.
+- Cancel, operator STOP, Web or RViz lease loss, DDS authority loss and
+  hardware fault revoke the task. Severe conditions require a new operator
+  goal after recovery. Watchdog, collision checking, RPM and wheel-direction
+  protection continue to apply.
+- The two Behavior Trees use Humble `GlobalUpdatedGoal` and `IsPathValid`.
+  The 1 Hz timer now bounds path checks. A new goal or an invalid path
+  triggers NavFn. The through-poses tree continues to prune waypoints as
+  it reaches them. The `expected_planner_frequency` parameter is the planner
+  duration warning threshold. An interval-based expiry would periodically
+  replace a path that is still valid, so the trees keep paths until a goal
+  or validity change. The existing Feasible RPP fallback and collision
+  projections remain in use.
+  [Humble path-validity tree](https://raw.githubusercontent.com/ros-navigation/navigation2/humble/nav2_bt_navigator/behavior_trees/navigate_w_replanning_only_if_path_becomes_invalid.xml)
+  [Humble planner service](https://raw.githubusercontent.com/ros-navigation/navigation2/humble/nav2_planner/src/planner_server.cpp)
+
+### Reproducing path diagnosis
+
+Capture the current native action, both paths, AMCL, odom, TF, timestamps,
+costmaps and bridge RPM during a future isolated test. The carrot's heading
+error and curvature can be derived in `base_link` with
+`atan2(y, x)` and `2*y/(x*x + y*y)`. Compare the start direction of successive
+global plans before associating a wheel reversal with the Feasible RPP fallback.
+
+```bash
+export ROS_DOMAIN_ID=42
+ros2 bag record /plan /received_global_plan /lookahead_point /lookahead_collision_arc \
+  /amcl_pose /odom /tf /tf_static /scan /global_costmap/costmap_raw \
+  /local_costmap/costmap_raw /amr/nav2_cmd_vel /amr/navigation_state /amr_bridge/status
+```
+
+For rollback and launch commands, see [Quick Start](../QUICK_START.md).
+
+### Test results for this release
+
+The Laptop tests used Humble, the actual Nav2 BTs and controller, a synthetic
+room and LiDAR, and an ESP32 simulator through a PTY. The 90° and 180° tests used
+a centered obstacle with alternating LiDAR displacement of ±1.8 cm. The STOP
+count includes the normal terminal STOP.
+
+| Initial heading error and tree | Plans | Detour switches | Rotation reversals | STOPPING | Time | Action |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 90°, baseline periodic replanning | 74 | 1 | 1 | 6 | 75.76 s | Succeeded |
+| 90°, validate current path | 2 | 1 | 1 | 4 | 73.24 s | Succeeded |
+| 180°, validate current path, first run | 3 | 2 | 1 | 5 | 80.74 s | Succeeded |
+| 180°, validate current path, repeat | 2 | 1 | 0 | 5 | 82.12 s | Succeeded |
+
+In the validity-gated runs, the costmap showed occupied or inscribed cells
+on the previous path at the side switches. In the 90° baseline, the three
+preceding costmap snapshots showed no blocked cells on the previous path
+at its side switch. A separate run inserted a new obstacle after the planner
+had produced a straight path. NavFn detoured and the goal succeeded.
+
+| Check | Result |
+| --- | --- |
+| Single goal and recoverable scan/odom/TF interruption | Verified STOP and explicit Resume in mock. A fresh scan with the recorded invalid `range_max` also caused STOP and required Resume. |
+| FollowWaypoints with multiple interruptions | Without an E-stop input, three points succeeded after explicit Resume. The test included a 3.2 s gap and checked the saved waypoint before each Resume. |
+| Verified E-stop behavior | Mock contact allowed native continuation across three short LiDAR interruptions. Opening the contact during a hold latched the fault and prevented motion. |
+| Operator Cancel, STOP and link loss | Cancellation, explicit STOP, an interrupted DDS command link and a lost authenticated WebSocket discarded a paused task without motion replay. |
+| RViz and native actions | The RViz GoalTool launched a goal in X11. Ten goals and a three-point `FollowWaypoints` mission succeeded. A separate paused `FollowWaypoints` test also passed with the active RViz panel lease. |
+| Same three coordinates and heading | `FollowWaypoints` completed in 21.94 s and `NavigateThroughPoses` in 14.91 s on the mock room map, each with x = 0.23, 0.42 and 0.65 m, y = 0 and yaw = 0. The Dashboard keeps `NavigateThroughPoses` and ran the same three points in 19.08 s. Its authenticated WebSocket test verified explicit Resume without a monitored contact. |
+| Pi4 ARM64 deployment and stationary check | The built overlay and bridge are active at the canonical Pi paths. The check connected the bridge to a PTY and the LiDAR driver to real hardware. The LiDAR reported Sensitivity at 8 kHz and published `laser_frame` scans with 1080 beams and `range_max=12.0`. The PTY observed zero ARM or velocity commands and verified final STOP. |
+| Real robot motion | Operational acceptance of physical motor movement, obstacle clearance and repeated route completion remains pending. |
+
+Mock logs for the old 90° tree, the new 90° tree and both 180°
+runs are in `/tmp/amr-bringup-mock-xo2kd2pw`,
+`/tmp/amr-bringup-mock-plzcwmbo`, `/tmp/amr-bringup-mock-o9o8ee2r` and
+`/tmp/amr-bringup-mock-erxsqjie` on the Laptop. The Pi holds its stationary
+acceptance log at `~/amr-navigation-acceptance/pi-stationary.log`.
