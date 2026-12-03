@@ -1106,20 +1106,24 @@ def run(args):
                                 laptop_log.read_text()).group(1))
             observed(lambda: retained().get('started_ns'))
             task_started = retained()['started_ns']
-            for label in ('pause-tf', 'localization', 'pause-scan'):
-                injection = directory / label
+            for label, inputs in (('pause-tf', ('pause-tf',)), ('localization', ()),
+                                  ('pause-scan', ('pause-scan',)),
+                                  ('combined scan and TF', ('pause-scan', 'pause-tf'))):
+                triggers = [directory / name for name in inputs]
                 try:
                     if label == 'localization':
                         os.kill(pid, signal.SIGSTOP)
                     else:
-                        injection.touch()
+                        for injection in triggers:
+                            injection.touch()
                     observed(lambda: (readiness.get('drive', {}).get('stop_verified')
                                      and not uart.firmware.running and not uart.firmware.armed))
                 finally:
                     if label == 'localization':
                         os.kill(pid, signal.SIGCONT)
                     else:
-                        injection.unlink(missing_ok=True)
+                        for injection in triggers:
+                            injection.unlink(missing_ok=True)
                 verified_stop()
                 count = uart.commands['V']
                 assert not pending.done() and retained()['started_ns'] == task_started
@@ -1130,24 +1134,39 @@ def run(args):
             assert response(pending, 45.).status == GoalStatus.STATUS_SUCCEEDED
             idle_ready()
         elif args.scenario == 'bridge-flap':
+            from geometry_msgs.msg import Twist, TwistStamped
+            from rclpy.qos import qos_profile_sensor_data
+
+            requested = []
+            motor = []
+            goal_node.create_subscription(Twist, '/amr/nav2_cmd_vel',
+                                          lambda msg: requested.append((msg.linear.x, msg.angular.z)),
+                                          qos_profile_sensor_data)
+            goal_node.create_subscription(TwistStamped, '/amr/navigation_cmd_vel',
+                                          lambda msg: motor.append((msg.twist.linear.x, msg.twist.angular.z)),
+                                          qos_profile_sensor_data)
             goal = new_motion(.50)
             pending = goal.get_result_async()
-            (directory / 'pause-scan').touch()
-            observed(lambda: retained().get('phase') == 'paused')
             flap = directory / 'bridge-flap'
+            observed(lambda: retained().get('native_status') == 'executing')
             dispatch = retained()['dispatch_ns']
             flap.touch()
-            time.sleep(.35)
-            observed(lambda: not readiness['drive']['navigation_authorized'])
-            assert retained()['dispatch_ns'] == dispatch
-            assert readiness['drive']['command_link_live'] and not pending.done()
-            assert retained()['phase'] == 'paused'
-            flap.unlink()
-            (directory / 'pause-scan').unlink()
+            try:
+                observed(lambda: (retained().get('phase') == 'paused'
+                                  and not readiness['drive']['navigation_authorized']))
+                verified_stop()
+                requested.clear()
+                motor.clear()
+                observed(lambda: len(motor) >= 5 and any(linear or angular for linear, angular in requested))
+                assert not any(linear or angular for linear, angular in motor)
+                assert retained()['native_status'] == 'executing' and retained()['dispatch_ns'] == dispatch
+                assert readiness['drive']['command_link_live'] and not pending.done()
+            finally:
+                flap.unlink(missing_ok=True)
             resume_task()
             result(goal, GoalStatus.STATUS_SUCCEEDED, 30.)
             idle_ready()
-            print('PASS a temporary bridge readiness flap on the same writer retains the goal', flush=True)
+            print('PASS executing native action requests motion while the held bridge receives only zero', flush=True)
         elif args.scenario == 'delayed-result':
             goal = new_motion(.50)
             pause = directory / 'pause-scan'
