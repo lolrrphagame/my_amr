@@ -1429,8 +1429,10 @@ def run(args):
             def nanos(stamp):
                 return stamp.sec * 1_000_000_000 + stamp.nanosec
             for previous, new in zip(plans, plans[1:]):
+                # Humble fills the raw publisher's header stamp and reserves
+                # metadata.update_time for the GetCostmap service response.
                 preceding = [costmap for costmap in costmaps
-                             if 0 <= nanos(new.header.stamp) - nanos(costmap.metadata.update_time) <= 1_600_000_000]
+                             if 0 <= nanos(new.header.stamp) - nanos(costmap.header.stamp) <= 1_600_000_000]
                 clearance.append([check_path(previous, costmap) for costmap in preceding])
             sides, side_switch_clearance = [], []
             for index, plan in enumerate(plans):
