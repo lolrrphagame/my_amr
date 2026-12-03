@@ -411,6 +411,24 @@ Dashboard `a9d8993`. The physical setup uses Pi4 `192.168.1.11`, Laptop
 | LiDAR startup | Pi logs show `80008002` on two startup attempts, an empty scan mode with 0 kHz and 0 m on another, and a failed forced scan mode. A subsequent startup reported Sensitivity, 8 kHz and a 12 m maximum. The gate rejects invalid scan metadata and samples without usable returns and reports the actual range metadata. |
 | Direction changes | The Web trace records repeated `DIRECTION_OR_DRIVEN_WHEEL_CHANGE` stops and no corresponding low-speed inhibit, UART operational error or hardware/control fault. Laptop logs show paths delivered to the controller about once per second. The captures lack synchronized plan geometry, carrot and pose samples, so they cannot identify whether NavFn switched sides, AMCL shifted, costmap changed or Feasible RPP toggled on the real robot. |
 
+### Timing of the direction changes in the physical Web run
+
+The complete `~/amr_web_test.log` has 13 entries into
+`STOPPING` for `DIRECTION_OR_DRIVEN_WHEEL_CHANGE`. The first to last
+span 99.68 s. The count covers the complete recorded run. Signed requested
+RPM before and at each stop identify 11 transitions between forward drive and turning, and two direct reversals
+of the requested turn direction. Sampled STOPPING-to-READY intervals were
+0.76–0.94 s (median 0.86 s). Both measured wheel speeds were zero in the
+first READY sample for each event.
+
+The matching Laptop log has 96 path deliveries between those two stop
+timestamps, spaced a median 1.05 s apart. The most recent delivery preceded
+each STOPPING sample by 0.02–0.94 s. This establishes repeated path delivery
+and wheel-direction interlocks. The timestamps alone cannot establish that
+a delivered path changed its detour side or that the controller's fallback
+triggered the stop. In particular, both ordinary RPP heading alignment and
+the feasible fallback can request the same in-place angular speed.
+
 ### Implementation and acceptance boundary
 
 - The Pi stops at its existing feedback deadline and reports the expiry.
