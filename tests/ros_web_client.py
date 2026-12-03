@@ -9,6 +9,46 @@ from app.ros_control import BrowserOwner
 from app.ros_monitor import RosMonitor
 
 
+def manual_socket(client, csrf, headers, monitor):
+    def wait_for(predicate, timeout=12.):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            snapshot = monitor.snapshot()
+            if predicate(snapshot):
+                return snapshot
+            time.sleep(.05)
+        raise AssertionError(monitor.snapshot())
+
+    def stationary(state):
+        return state.get('manual_ready') and state.get('drive', {}).get('stop_verified')
+
+    wait_for(stationary)
+    packet = dict(type='manual', csrf=csrf)
+    for close_while_held in (False, True):
+        with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
+            socket.send_json(dict(type='manual_speed', value=.05, csrf=csrf))
+            wait_for(lambda state: state.get('manual_speed') == .05)
+            socket.send_json(dict(packet, phase='start', direction='forward'))
+            running = False
+            for _ in range(9):
+                time.sleep(.09)
+                socket.send_json(dict(packet, phase='hold'))
+                running |= monitor.snapshot().get('drive', {}).get('state') == 'RUNNING'
+            assert running, monitor.snapshot()
+            if not close_while_held:
+                socket.send_json(dict(packet, phase='stop'))
+                wait_for(stationary)
+        wait_for(stationary)
+
+    with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
+        for _ in range(5):
+            socket.send_json(dict(packet, phase='hold'))
+            time.sleep(.1)
+        assert stationary(monitor.snapshot())
+    print('PASS authenticated Web Manual speed, hold, release, disconnect and no cached replay',
+          flush=True)
+
+
 def websocket_task(mode):
     from fastapi.testclient import TestClient
     from app.accounts import AccountStore
@@ -29,6 +69,9 @@ def websocket_task(mode):
             })
             assert response.is_success, response.text
             csrf = client.get('/api/auth/session').json()['csrf']
+            if mode == 'manual':
+                manual_socket(client, csrf, headers, app.state.ros)
+                return
             with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
                 for _ in range(100):
                     sample = socket.receive_json()
@@ -61,6 +104,8 @@ def websocket_task(mode):
                             socket.send_json({'type': 'keepalive', 'csrf': csrf})
                         else:
                             raise RuntimeError('Dashboard did not report the LiDAR hold')
+                        if mode == 'hold-resume':
+                            assert sample['global_plan'], sample
                         if mode == 'hold-stop':
                             socket.send_json({'type': 'stop', 'csrf': csrf})
                             for _ in range(20):
@@ -86,8 +131,10 @@ def websocket_task(mode):
                         for _ in range(230):
                             sample = socket.receive_json()
                             assert 'error' not in sample, sample
-                            if sample.get('web_result') == 'succeeded' and sample['drive']['stop_verified']:
-                                print('PASS authenticated WebSocket Resume and Goal succeeded', flush=True)
+                            if (sample.get('web_result') == 'succeeded'
+                                    and sample['drive']['stop_verified']
+                                    and not sample['global_plan'] and not sample['local_plan']):
+                                print('PASS authenticated WebSocket Resume, Goal and path cleanup', flush=True)
                                 return
                             socket.send_json({'type': 'keepalive', 'csrf': csrf})
                         raise RuntimeError('Resumed WebSocket Goal did not complete')
@@ -107,7 +154,7 @@ def websocket_task(mode):
 
 def main():
     mode = sys.argv[1]
-    if mode in ('kill', 'disconnect', 'hold-stop', 'hold-resume', 'hold-disconnect'):
+    if mode in ('kill', 'disconnect', 'hold-stop', 'hold-resume', 'hold-disconnect', 'manual'):
         websocket_task(mode)
         return
     monitor = RosMonitor()

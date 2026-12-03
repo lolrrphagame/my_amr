@@ -68,7 +68,7 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 ament_python_install_package(amr_bringup)
-install(PROGRAMS scripts/activate scripts/amr_bringup_pi scripts/amr_bringup_health
+install(PROGRAMS scripts/activate scripts/amr_bringup_pi scripts/amr_bringup_health scripts/amr_save_map
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

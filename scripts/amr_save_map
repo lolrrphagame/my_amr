@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Save a stopped live SLAM Toolbox map with the Humble map saver."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+import rclpy
+from rclpy.qos import qos_profile_action_status_default
+from std_msgs.msg import String
+import yaml
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('name', help='New map name without an extension')
+    parser.add_argument('--maps-dir', type=Path, default=Path.home() / 'dev_ws/maps')
+    args = parser.parse_args()
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', args.name):
+        parser.error('Use letters, digits, hyphens or underscores in the map name')
+    directory = args.maps_dir.expanduser().resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    final_yaml = directory / (args.name + '.yaml')
+    final_png = directory / (args.name + '.png')
+    if os.path.lexists(final_yaml) or os.path.lexists(final_png):
+        parser.exit(1, 'Map already exists. Choose a new name.\n')
+
+    rclpy.init(args=[])
+    node = rclpy.create_node('amr_map_save_check')
+    status = {}
+
+    def state(message):
+        try:
+            report = json.loads(message.data)
+            if isinstance(report, dict):
+                status.clear()
+                status.update(report)
+        except ValueError:
+            pass
+
+    node.create_subscription(String, '/amr/navigation_state', state, qos_profile_action_status_default)
+
+    def live_mapping():
+        writers = node.get_publishers_info_by_topic('/map')
+        age = time.monotonic_ns() - status.get('sent_monotonic_ns', 0)
+        if (len(writers) == 1 and writers[0].node_name == 'slam_toolbox'
+                and node.count_publishers('/amr/navigation_state') == 1
+                and status.get('mode') == 'mapping' and 0 <= age < 400_000_000
+                and status.get('drive', {}).get('stop_verified') is True
+                and not status.get('manual_active') and not status.get('fault')):
+            return bytes(writers[0].endpoint_gid)
+        return None
+
+    try:
+        due = time.monotonic() + 6.
+        while time.monotonic() < due and not live_mapping():
+            rclpy.spin_once(node, timeout_sec=.1)
+        writer = live_mapping()
+        if writer is None:
+            parser.exit(1, 'One active SLAM map and verified STOP are required.\n')
+        with tempfile.TemporaryDirectory(dir=directory, prefix='.amr-map-') as staging:
+            basename = Path(staging) / args.name
+            subprocess.run(['ros2', 'run', 'nav2_map_server', 'map_saver_cli',
+                            '-t', '/map', '-f', str(basename), '--fmt', 'png',
+                            '--ros-args', '-p', 'map_subscribe_transient_local:=true'],
+                           check=True, timeout=20)
+            for _ in range(4):
+                rclpy.spin_once(node, timeout_sec=.10)
+            if live_mapping() != writer:
+                parser.exit(1, 'Mapping source or verified STOP changed while saving.\n')
+            with basename.with_suffix('.yaml').open() as stream:
+                metadata = yaml.safe_load(stream)
+            if metadata.get('image') != final_png.name:
+                parser.exit(1, 'Map saver returned an unexpected image filename.\n')
+            os.link(basename.with_suffix('.png'), final_png)
+            try:
+                os.link(basename.with_suffix('.yaml'), final_yaml)
+            except OSError:
+                final_png.unlink(missing_ok=True)
+                raise
+        print(final_yaml)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        parser.exit(1, f'Map save failed: {exc}\n')
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

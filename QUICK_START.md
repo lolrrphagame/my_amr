@@ -59,32 +59,107 @@ operator connection and use **Resume mission** after feedback and verified
 STOP recover. **Cancel mission**, **Request STOP**, or lost Web control ends
 the task. The Pi bringup can stay running when switching interfaces.
 
-Automatic continuation of a brief LiDAR gap requires a monitored E-stop. If a
-verified auxiliary contact is wired to the Pi, supply
-`estop_gpio:=/dev/gpiochipN:offset` on Terminal 1 and use the Ubuntu
-Humble host's `python3-libgpiod` 1.x binding. The Bridge expects an
-active-high healthy 3.3 V signal with pull-down, and latches any
-contact transition or read failure. Verify the auxiliary contact and
-independent power cutoff with motor power isolated before enabling
-this option. Longer gaps and invalid sensor samples require operator Resume.
-A latched hardware fault or lost control authority revokes the retained task.
-The paused task exists for the current bringup and control connection.
+Brief LiDAR, odometry, TF and localization interruptions can recover
+automatically only after an independent motor cutoff, restart interlock
+and feedback contact have been physically verified. The current Pi wiring
+uses operator Resume. Once qualified, use both
+`estop_gpio:=/dev/gpiochipN:offset` and `auto_resume:=true` on Terminal 1.
+The monitored input uses the Ubuntu Humble `python3-libgpiod` 1.x binding,
+an active-high healthy 3.3 V signal and a pull-down. The bridge latches any
+edge or read failure. Long gaps and ambiguous native failures wait for
+operator Resume. STOP, Cancel, lost ownership and hardware faults end the
+retained task. RViz and Dashboard path overlays clear on completion and
+stay visible during a pause.
 
 NavFn checks the active global path once per second. It computes a new path
 for a changed goal or a blocked path. The local controller continues to check
 collision and the bridge keeps its existing motor protections.
 
-## Pi rollback
+## Manual and SLAM Mapping
 
-Stop both bringups and verify motor STOP first. On the Pi, restore the previous
-overlay and control directory as a pair. The released folders remain available
-for redeployment.
+Stop the previous mode with verified STOP before starting a different mode.
+Manual motor commands are disabled by default on the current robot pending
+isolated hardware acceptance. The commands below check LiDAR and SLAM with
+motor power isolated.
+
+Pi, for Mapping:
 
 ```bash
-mv -T "$HOME/robot_ws/install-navigation" "$HOME/robot_ws/install-navigation-resume-link"
-mv -T "$HOME/robot_ws/install-navigation-before-resume" "$HOME/robot_ws/install-navigation"
-mv -T "$HOME/amr_uart_navigation" "$HOME/amr_uart_navigation-resume-link"
-mv -T "$HOME/amr_uart_navigation-before-resume" "$HOME/amr_uart_navigation"
+source /opt/ros/humble/setup.bash
+source ~/robot_ws/install-navigation/setup.bash
+ros2 launch my_amr robot_bringup.launch.py mode:=mapping pi:=192.168.1.11 laptop:=192.168.1.9 control_dir:="$HOME/amr_uart_navigation" stationary_only:=true
+```
+
+Laptop, for Mapping with RViz:
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/dev_ws/install/setup.bash
+ros2 launch my_amr mapping.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 stationary_only:=true
+```
+
+For standalone Manual, use `mode:=teleop` on the Pi and
+`teleop.launch.py` on the Laptop. Motion commissioning with a PTY or
+qualified hardware uses `manual_motion:=true` instead of
+`stationary_only:=true` on both hosts. Choose one Manual input:
+
+- Keyboard fallback uses the Laptop launch above. In another Laptop
+  terminal run the following and keep the window focused for W/A/S/D.
+
+  ```bash
+  source /opt/ros/humble/setup.bash
+  export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+  python3 ~/amr_phase_v3_work/ESP32_AMR/tools/amr_manual_keyboard.py --speed 0.045
+  ```
+
+- Dashboard input uses `web_control:=true` on the Laptop Mapping or
+  Manual launch, then Terminal 3. Open Navigation during Mapping to see
+  the live map alongside the hold-to-drive controls. Hardware motion
+  qualification applies to both Web Manual and Keyboard Teleop.
+
+When the wheels have stopped and SLAM Toolbox owns `/map`, save the map
+from an authorized Laptop terminal. Choose a name that has not been used.
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/dev_ws/install/setup.bash
+export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ros2 run my_amr amr_save_map amr_classroom_defense
+```
+
+### Demonstration sequence
+
+1. After Manual motion qualification, start the Mapping pair in the new
+   room. Scan using the Dashboard or the RViz and keyboard fallback.
+   Mapping starts with an empty SLAM session and publishes live occupancy.
+2. Release input, verify STOP and save the map. Stop Laptop Mapping,
+   then stop the Pi and confirm **Final STOP and stationary feedback verified**.
+3. Start Pi Navigation using Terminal 1. On the Laptop load the saved map:
+
+   ```bash
+   source /opt/ros/humble/setup.bash
+   source ~/dev_ws/install/setup.bash
+   ros2 launch my_amr navigation.launch.py pi:=192.168.1.11 laptop:=192.168.1.9 map:="$HOME/dev_ws/maps/amr_classroom_defense.yaml"
+   ```
+
+4. Set Initial Pose, wait for READY and try a Goal, then a waypoint route.
+   For Dashboard control, add `web_control:=true rviz:=false` to step 3 and
+   start Terminal 3. Saved Home and waypoints are specific to the active map.
+5. To shut down, release Manual input or request STOP and verify stationary
+   feedback. Close any keyboard controller, then stop Laptop and Pi
+   bringups in that order and verify the Pi's final STOP message.
+
+## Pi rollback
+
+Stop both bringups and verify motor STOP first. Restore the prior deployed
+overlay and control directory together. The staged recovery release remains
+available for redeployment.
+
+```bash
+ln -s "$HOME/robot_ws/install-navigation-resume" "$HOME/robot_ws/install-navigation.rollback"
+mv -Tf "$HOME/robot_ws/install-navigation.rollback" "$HOME/robot_ws/install-navigation"
+ln -s "$HOME/amr_uart_navigation-resume" "$HOME/amr_uart_navigation.rollback"
+mv -Tf "$HOME/amr_uart_navigation.rollback" "$HOME/amr_uart_navigation"
 ```
 
 For a full rollback, stop the Dashboard and use these commands on the
@@ -92,9 +167,9 @@ Laptop after saving any uncommitted changes. Then use the launch commands
 above from fresh shells.
 
 ```bash
-git -C "$HOME/dev_ws/src/my_amr" switch --detach 334fd34
-git -C "$HOME/amr_phase_v3_work/ESP32_AMR" switch --detach b206f55
-git -C "$HOME/Projects/PBL4_Dashboard" switch --detach a9d8993
+git -C "$HOME/dev_ws/src/my_amr" switch --detach 374aea8
+git -C "$HOME/amr_phase_v3_work/ESP32_AMR" switch --detach a757ec9
+git -C "$HOME/Projects/PBL4_Dashboard" switch --detach f1ea8f0
 source /opt/ros/humble/setup.bash
 (cd "$HOME/dev_ws" && colcon build --packages-select my_amr --symlink-install)
 npm --prefix "$HOME/Projects/PBL4_Dashboard/frontend" run build

@@ -40,7 +40,7 @@ FILES = {
 }
 PUBLIC_ARGUMENTS = ('public_domain', 'private_domain', 'pi', 'laptop', 'control_dir')
 ROBOT_ARGUMENTS = ('serial_port', 'lidar_port', 'lidar_baud', 'lidar_scan_mode', 'session_seconds',
-                   'estop_gpio')
+                   'estop_gpio', 'auto_resume')
 NAV_ARGUMENTS = ('map', 'amcl_params', 'nav2_params', 'nav_bt')
 
 
@@ -112,8 +112,9 @@ def configuration(path, mode, role, overrides=None, *, native=False):
             files = ('amr_navigation_bridge.py',) if native else (
                 'amr_ros2_bridge_v3_3.py', 'tools/amr_cmd_vel_adapter.py')
         else:
-            files = ('amr_odom_from_joints.py', 'amr_navigation_velocity.py') if native else (
-                'amr_odom_from_joints.py',)
+            files = ('amr_odom_from_joints.py',)
+            if native:
+                files += ('amr_navigation_velocity.py' if mode == 'navigation' else 'amr_manual_velocity.py',)
         for item in files:
             file_path(directory / item)
         settings['control_dir'] = directory

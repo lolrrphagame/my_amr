@@ -62,7 +62,7 @@ def critical_exit(event, context):
     return [EmitEvent(event=Shutdown(reason=reason))]
 
 
-def pi_actions(settings, mode, legacy, logs, *, native, stationary):
+def pi_actions(settings, mode, legacy, logs, *, native, stationary, manual_motion):
     # Catch manually started drivers before opening either device. The bridge
     # also claims the UART exclusively while it runs.
     fuser = shutil.which('fuser')
@@ -83,10 +83,16 @@ def pi_actions(settings, mode, legacy, logs, *, native, stationary):
     if native:
         command = [sys.executable, '-Bu', str(settings['control_dir'] / 'amr_navigation_bridge.py'),
                    '--port', str(settings['serial_port']), '--library', velocity_library()]
-        if stationary:
+        if mode != 'navigation':
+            command.append('--manual')
+        if stationary or (mode != 'navigation' and not manual_motion):
             command.append('--stationary-only')
         if settings.get('estop_gpio'):
             command.extend(['--estop-gpio', str(settings['estop_gpio'])])
+        if settings.get('auto_resume') in (True, 'true'):
+            if mode != 'navigation' or not settings.get('estop_gpio'):
+                raise ValueError('auto_resume requires Navigation and a verified estop_gpio')
+            command.append('--auto-resume')
         return [lidar, ExecuteProcess(cmd=command, name='motor_bridge',
                                       output='full', sigterm_timeout='8')]
 
@@ -164,6 +170,7 @@ def launch_description(role, default_mode):
         declarations.extend([
             DeclareLaunchArgument('legacy_navigation', default_value='false', choices=['true', 'false']),
             DeclareLaunchArgument('stationary_only', default_value='false', choices=['true', 'false']),
+            DeclareLaunchArgument('manual_motion', default_value='false', choices=['true', 'false']),
         ])
     if role == 'pi':
         declarations.append(DeclareLaunchArgument('legacy_teleop', default_value='false',
@@ -181,11 +188,13 @@ def launch_description(role, default_mode):
 
         mode = argument('mode')
         values = {key: argument(key) for key in overrides}
-        native = (role in ('pi', 'laptop') and mode == 'navigation'
-                  and argument('legacy_navigation') == 'false')
-        stationary = role in ('pi', 'laptop') and argument('stationary_only') == 'true'
-        settings = configuration(argument('config'), mode, role, values, native=native)
         legacy = role == 'pi' and argument('legacy_teleop') == 'true'
+        native = (role in ('pi', 'laptop') and not legacy
+                  and (mode != 'navigation' or argument('legacy_navigation') == 'false'))
+        stationary = role in ('pi', 'laptop') and argument('stationary_only') == 'true'
+        manual_motion = (role in ('pi', 'laptop') and not stationary
+                         and argument('manual_motion') == 'true')
+        settings = configuration(argument('config'), mode, role, values, native=native)
         if mode == 'navigation' and legacy:
             raise ValueError('legacy_teleop is available in mapping and teleop modes only')
         logs = log_directory(role)
@@ -210,7 +219,8 @@ def launch_description(role, default_mode):
         actions.append(RegisterEventHandler(OnProcessExit(on_exit=critical_exit)))
         actions.append(LogInfo(msg=f'{mode} {role}. See {logs} and the ROS launch log directory.'))
         if role == 'pi':
-            actions.extend(pi_actions(settings, mode, legacy, logs, native=native, stationary=stationary))
+            actions.extend(pi_actions(settings, mode, legacy, logs, native=native, stationary=stationary,
+                                      manual_motion=manual_motion))
         else:
             if role == 'laptop':
                 rviz_config = (argument('rviz_config') or settings.get('rviz_config', 'default')
@@ -223,7 +233,8 @@ def launch_description(role, default_mode):
                         cmd = [sys.executable, '-Bu',
                                str(settings['control_dir'] / 'amr_navigation_velocity.py'),
                                '--library', velocity_library(),
-                               '--amcl-tolerance', str(amcl['transform_tolerance'])]
+                               '--amcl-tolerance', str(amcl['transform_tolerance']),
+                               '--map-file', str(settings['map'])]
                         if web:
                             cmd.append('--web-control')
                         if rviz_config and not web:
@@ -239,6 +250,15 @@ def launch_description(role, default_mode):
                         actions.append(ExecuteProcess(cmd=cmd, additional_env=env,
                                                       name='navigation_guard', output='full',
                                                       sigterm_timeout='8'))
+                    return [GroupAction(actions=actions)]
+                if native:
+                    cmd = [sys.executable, '-Bu', str(settings['control_dir'] / 'amr_manual_velocity.py'),
+                           '--library', velocity_library(), '--mode', mode]
+                    if argument('web_control') == 'true':
+                        cmd.append('--web-control')
+                    if manual_motion:
+                        cmd.append('--enable-motion')
+                    actions.append(ExecuteProcess(cmd=cmd, name='manual_velocity', output='full'))
                     return [GroupAction(actions=actions)]
             control = Path(settings.get('control_dir', settings['laptop_control'])).expanduser()
             actions.append(ExecuteProcess(

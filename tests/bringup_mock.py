@@ -96,7 +96,12 @@ def fake_lidar():
             rx = ((room_end if dx > 0 else -1.95) - x) / dx if abs(dx) > 1e-7 else 8.
             ry = ((1.95 if dy > 0 else -1.95) - y) / dy if abs(dy) > 1e-7 else 8.
             distance = min(rx, ry, 8.)
-            if obstacle_kind is not None:
+            if obstacle_kind in ('manual-front', 'manual-rear', 'manual-turn'):
+                direction = {'manual-front': 0., 'manual-rear': math.pi,
+                             'manual-turn': math.pi / 2}[obstacle_kind]
+                if abs(math.remainder(angle - yaw - direction, 2 * math.pi)) < .055:
+                    distance = min(distance, .22)
+            elif obstacle_kind is not None:
                 # Ray-circle intersection for an obstacle absent from the saved map.
                 jitter = .018 if scan_count % 2 == 0 else -.018
                 obstacle_y = jitter if obstacle_kind == 'symmetric' else .30
@@ -227,6 +232,110 @@ def stop(process):
             process.wait()
 
 
+
+def manual_trial(args, directory, env, uart):
+    import rclpy
+    from geometry_msgs.msg import TwistStamped
+    from nav_msgs.msg import OccupancyGrid
+    from rclpy.qos import qos_profile_action_status_default
+    from std_msgs.msg import String
+    from amr_ground_protocol import command_qos
+    import secrets
+
+    os.environ.update(ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
+                      RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
+    sys.path.insert(0, str(args.checkout))
+    rclpy.init()
+    node = rclpy.create_node('amr_manual_keyboard')
+    status, maps = {}, []
+    node.create_subscription(String, '/amr/navigation_state',
+                             lambda msg: status.update(json.loads(msg.data)), qos_profile_action_status_default)
+    node.create_subscription(OccupancyGrid, '/map', maps.append, qos_profile_action_status_default)
+    writer = node.create_publisher(TwistStamped, '/amr/manual_intent', command_qos())
+
+    def observed(predicate, timeout=12.):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            rclpy.spin_once(node, timeout_sec=.05)
+            if predicate():
+                return
+        raise AssertionError(status)
+
+    def publish(token, phase, linear=0., angular=0.):
+        message = TwistStamped()
+        message.header.stamp = node.get_clock().now().to_msg()
+        message.header.frame_id = f'{phase}/{token}'
+        message.twist.linear.x, message.twist.angular.z = linear, angular
+        writer.publish(message)
+
+    def verified_stop():
+        observed(lambda: status.get('manual_ready') and not status.get('manual_active')
+                 and status.get('drive', {}).get('stop_verified')
+                 and not uart.firmware.running and not uart.firmware.armed)
+
+    def hold(linear, angular, *, moving=True):
+        token = secrets.token_hex(16)
+        count = len(uart.velocities)
+        ready = time.monotonic()
+        publish(token, 'start', linear, angular)
+        while time.monotonic() - ready < .6:
+            rclpy.spin_once(node, timeout_sec=.06)
+            time.sleep(.015)
+            publish(token, 'hold', linear, angular)
+        if moving:
+            assert len(uart.velocities) > count, status
+            left, right = uart.velocities[-1]
+            assert max(abs(left), abs(right)) <= 15.
+            if linear:
+                assert left * linear > 0. and right * linear > 0.
+            else:
+                assert left * angular < 0. and right * angular > 0.
+        else:
+            assert len(uart.velocities) == count, status
+        return token
+
+    try:
+        verified_stop()
+        observed(lambda: maps and len(maps[-1].data) > 10)
+        assert node.count_publishers('/map') == 1
+        assert not any(name == 'amcl' for name in node.get_node_names())
+        for linear, angular in ((.045, 0.), (-.05, 0.), (0., .25), (0., -.25)):
+            token = hold(linear, angular)
+            publish(token, 'stop')
+            verified_stop()
+        token = hold(.05, 0.)
+        verified_stop()  # No further input, simulating a dead key source.
+        count = len(uart.velocities)
+        for _ in range(6):
+            publish(token, 'hold', .05, 0.)
+            rclpy.spin_once(node, timeout_sec=.05)
+            time.sleep(.04)
+        assert len(uart.velocities) == count
+        obstacle = directory / 'obstacle'
+        for case, linear, angular in (('manual-front', .045, 0.), ('manual-rear', -.045, 0.),
+                                      ('manual-turn', 0., .25)):
+            obstacle.write_text(case)
+            time.sleep(.45)
+            hold(linear, angular, moving=False)
+            obstacle.unlink()
+            verified_stop()
+        print('PASS four Manual directions, release, source timeout, stale hold and collision envelopes',
+              flush=True)
+        out = directory / 'saved_maps'
+        save = ['ros2', 'run', 'my_amr', 'amr_save_map', 'mock_classroom', '--maps-dir', str(out)]
+        save_env = dict(env, ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0')
+        subprocess.run(save, env=save_env, check=True, timeout=30)
+        yaml_file = out / 'mock_classroom.yaml'
+        before = yaml_file.read_bytes()
+        assert (out / 'mock_classroom.png').is_file()
+        assert subprocess.run(save, env=save_env, timeout=10).returncode != 0
+        assert yaml_file.read_bytes() == before
+        print('PASS live SLAM without AMCL, map saved and overwrite rejected', flush=True)
+        return yaml_file
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
 def run(args):
     directory = Path(tempfile.mkdtemp(prefix='amr-bringup-mock-'))
     print(f'Mock bringup logs {directory}', flush=True)
@@ -252,7 +361,7 @@ def run(args):
             "from pathlib import Path\nimport sys\n"
             "from amr_bringup import settings\n"
             f"settings.runtime_dir = lambda: Path({str(runtime)!r})\n")
-        if args.scenario == 'recovery':
+        if args.scenario in ('recovery', 'auto-recovery'):
             test_setup += (
                 "from nav_msgs.msg import Odometry\n"
                 "from rclpy.publisher import Publisher\n"
@@ -268,7 +377,37 @@ def run(args):
                 "    return previous_publish(self, msg)\n"
                 "Publisher.publish = filtered_publish\n"
             )
-        monitored = args.scenario in (*WAYPOINT_SCENARIOS[:-1], 'web-scan')
+        monitored = args.scenario in (*WAYPOINT_SCENARIOS[:-1], 'web-scan', 'auto-recovery')
+        if args.scenario == 'delayed-result':
+            test_setup += (
+                "from amr_navigation_task import NavigationTasks\n"
+                "import time\n"
+                "original_cancel = NavigationTasks.cancel_native\n"
+                "cancel_due = {}\n"
+                "def delayed_cancel(self, task):\n"
+                "    now = time.monotonic()\n"
+                "    due = cancel_due.setdefault(task.native_id, now + .35)\n"
+                "    if now >= due: original_cancel(self, task)\n"
+                "NavigationTasks.cancel_native = delayed_cancel\n"
+                "original_result = NavigationTasks.result\n"
+                "def delayed_result(self, task, future):\n"
+                "    def deliver():\n"
+                "        timer.cancel()\n"
+                "        original_result(self, task, future)\n"
+                "    timer = self.node.create_timer(.85, deliver)\n"
+                "NavigationTasks.result = delayed_result\n"
+            )
+        if args.scenario == 'bridge-flap':
+            test_setup += (
+                "from amr_navigation_bridge import NavigationBridge\n"
+                f"flap = Path({str(directory / 'bridge-flap')!r})\n"
+                "original_status = NavigationBridge.status\n"
+                "def transient(self):\n"
+                "    status = original_status(self)\n"
+                "    if flap.exists(): status['navigation_authorized'] = False\n"
+                "    return status\n"
+                "NavigationBridge.status = transient\n"
+            )
         if monitored:
             test_setup += (
                 "import amr_navigation_link\n"
@@ -322,7 +461,34 @@ def run(args):
         robot_log, laptop_log = directory / 'pi.log', directory / 'laptop.log'
         pi_args = ['stationary_only:=true'] if args.stationary_only and not legacy else []
         if monitored:
-            pi_args.append('estop_gpio:=/dev/gpiochip0:17')  # Replaced by MockEstop in PTY tests.
+            pi_args.extend(['estop_gpio:=/dev/gpiochip0:17', 'auto_resume:=true'])  # MockEstop.
+        if args.scenario == 'manual-web':
+            robot = launch('robot_bringup', robot_log, env, *common, 'mode:=mapping', 'manual_motion:=true')
+            laptop = launch('mapping', laptop_log, env, *common, 'manual_motion:=true',
+                            'web_control:=true', 'rviz:=false')
+            runner = Path(__file__).with_name('ros_web_client.py')
+            web_env = dict(os.environ, PYTHONPATH=str(args.dashboard / 'backend'),
+                           ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
+                           RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
+            subprocess.run([args.dashboard / 'backend/.venv/bin/python', runner, 'manual'],
+                           env=web_env, check=True, timeout=37)
+            assert uart.commands['V'] > 0
+            assert not uart.firmware.armed and not uart.firmware.running
+            return
+        if args.scenario == 'manual-mapping':
+            robot = launch('robot_bringup', robot_log, env, *common, 'mode:=mapping', 'manual_motion:=true')
+            laptop = launch('mapping', laptop_log, env, *common, 'manual_motion:=true', 'rviz:=false')
+            saved_map = manual_trial(args, directory, env, uart)
+            stop(laptop)
+            stop(robot)
+            assert 'Final STOP and stationary feedback verified' in robot_log.read_text()
+            (directory / 'start-pose').touch()
+            robot = launch('robot_bringup', directory / 'pi-nav.log', env, *common)
+            nav_log = directory / 'reload-nav.log'
+            laptop = launch('navigation', nav_log, env, *common, 'rviz:=false', f'map:={saved_map}')
+            wait_for(lambda: 'Navigation ready' in nav_log.read_text(), 37., 'Saved map did not reach Nav2 ready')
+            print('PASS verified STOP handover and saved SLAM map loaded into Nav2', flush=True)
+            return
         robot = launch('robot_bringup', robot_log, env, *common, *pi_args)
         laptop = launch('navigation', laptop_log, env, *common,
                         *nav_args, 'rviz:=true' if args.rviz else 'rviz:=false',
@@ -565,6 +731,102 @@ def run(args):
                     print('PASS E-stop press/release during hold stays latched, no automatic motion', flush=True)
             finally:
                 scan_pause.unlink(missing_ok=True)
+        elif args.scenario == 'auto-recovery':
+            goal = new_motion(.85)
+            pending = goal.get_result_async()
+            pid = int(re.search(r'\[amcl-\d+\]: process started with pid \[(\d+)\]',
+                                laptop_log.read_text()).group(1))
+            for label in ('pause-odom', 'pause-tf', 'localization', 'pause-scan'):
+                injection = directory / label
+                try:
+                    if label == 'localization':
+                        os.kill(pid, signal.SIGSTOP)
+                    else:
+                        injection.touch()
+                    observed(lambda: retained().get('phase') == 'paused')
+                finally:
+                    if label == 'localization':
+                        os.kill(pid, signal.SIGCONT)
+                    else:
+                        injection.unlink(missing_ok=True)
+                verified_stop()
+                count = uart.commands['V']
+                assert not pending.done()
+                observed(lambda: retained().get('phase') == 'running'
+                         and uart.commands['V'] > count, 8.)
+                print(f'PASS automatic {label} recovery with verified mock E-stop', flush=True)
+            assert response(pending, 45.).status == GoalStatus.STATUS_SUCCEEDED
+            idle_ready()
+        elif args.scenario == 'bridge-flap':
+            goal = new_motion(.50)
+            pending = goal.get_result_async()
+            (directory / 'pause-scan').touch()
+            observed(lambda: retained().get('phase') == 'paused')
+            flap = directory / 'bridge-flap'
+            epoch = readiness['drive']['command_epoch']
+            flap.touch()
+            time.sleep(.35)
+            observed(lambda: not readiness['drive']['navigation_authorized'])
+            assert readiness['drive']['command_epoch'] == epoch
+            assert readiness['drive']['command_link_live'] and not pending.done()
+            assert retained()['phase'] == 'paused'
+            flap.unlink()
+            (directory / 'pause-scan').unlink()
+            resume_task()
+            result(goal, GoalStatus.STATUS_SUCCEEDED, 30.)
+            idle_ready()
+            print('PASS a temporary bridge readiness flap on the same epoch retains the goal', flush=True)
+        elif args.scenario == 'delayed-result':
+            goal = new_motion(.50)
+            pause = directory / 'pause-scan'
+            for _ in range(2):
+                pause.touch()
+                observed(lambda: retained().get('phase') == 'paused')
+                verified_stop()
+                pause.unlink()
+                count = uart.commands['V']
+                resume_task()
+                assert uart.commands['V'] == count
+                observed(lambda: retained().get('phase') == 'running')
+            result(goal, GoalStatus.STATUS_SUCCEEDED, 30.)
+            idle_ready()
+            print('PASS delayed native results and a second sensor interruption after Resume', flush=True)
+        elif args.scenario == 'visualization':
+            from nav_msgs.msg import Path as PathMsg
+            plotted = []
+            goal_node.create_subscription(PathMsg, '/amr/visualization/global_plan',
+                                          plotted.append, qos_profile_action_status_default)
+            goal = new_motion(.38)
+            observed(lambda: plotted and plotted[-1].poses)
+            scan_pause = directory / 'pause-scan'
+            scan_pause.touch()
+            observed(lambda: retained().get('phase') == 'paused')
+            verified_stop()
+            assert plotted[-1].poses
+            scan_pause.unlink()
+            resume_task()
+            result(goal, GoalStatus.STATUS_SUCCEEDED)
+            observed(lambda: plotted and not plotted[-1].poses)
+            idle_ready()
+
+            goal = new_motion(.98)
+            observed(lambda: plotted and plotted[-1].poses)
+            retire(goal)
+            observed(lambda: plotted and not plotted[-1].poses)
+
+            goal = new_motion(.98)
+            observed(lambda: plotted and plotted[-1].poses)
+            stop_client = goal_node.create_client(Trigger, '/amr/stop_navigation')
+            assert response(stop_client.call_async(Trigger.Request()), 3.).success
+            result(goal, GoalStatus.STATUS_ABORTED)
+            idle_ready()
+            observed(lambda: plotted and not plotted[-1].poses)
+            last_count = len(plotted)
+            until = time.monotonic() + .6
+            while time.monotonic() < until:
+                rclpy.spin_once(goal_node, timeout_sec=.05)
+            assert not any(msg.poses for msg in plotted[last_count:])
+            print('PASS relay retains paused paths and clears on success, cancel and abort', flush=True)
         elif args.scenario == 'recovery':
             for case in ('pause-scan', *FEEDBACK_FAULTS):
                 goal = new_motion(.95)
@@ -1031,7 +1293,7 @@ if __name__ == '__main__':
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
-                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'turn-resume', *WAYPOINT_SCENARIOS,
+                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'visualization', 'turn-resume', 'manual-mapping', 'manual-web', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),

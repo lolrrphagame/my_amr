@@ -515,3 +515,107 @@ runs are in `/tmp/amr-bringup-mock-xo2kd2pw`,
 `/tmp/amr-bringup-mock-plzcwmbo`, `/tmp/amr-bringup-mock-o9o8ee2r` and
 `/tmp/amr-bringup-mock-erxsqjie` on the Laptop. The Pi holds its stationary
 acceptance log at `~/amr-navigation-acceptance/pi-stationary.log`.
+
+## Recovery, visualization and Mapping release
+
+Navigation baseline was `374aea8` / `a757ec9` / `f1ea8f0` for my_amr,
+ESP32_AMR and Dashboard respectively. This release retains ROS domain 42,
+the validity-based NavFn BTs, the Feasible RPP controller and the existing
+costmap, firmware, motor speed limits and watchdogs.
+
+### Field incident on 3 December 2026
+
+The Laptop log `2026-12-03-07-51-30-690067-tanloc-Legion-R9000P-ADR10-20329`
+and Pi log `2026-12-03-00-51-19-648184-robot1-3297` describe the same session.
+At Unix time 1796259153.445 the tightest forwarded deadline was odometry
+and odom→base_link TF. The gate issued a pause, then offered operator Resume.
+At 1796259293.845 it reported localization expiry. The native goal entered
+cancellation and the bridge readiness message appeared 39.8 ms after the
+expiry. The previous gate treated any motor-authorization drop as loss of
+ownership and discarded the paused task. At 1796259415.885 both odometry
+deadlines expired again, with bridge readiness lost about 40 ms later.
+The log also contains bridge-unavailable events without an adjacent
+diagnosed feedback expiry, and later successful native Goals.
+
+Odometry and its TF keep the same encoder measurement stamp from the Pi,
+so they can age together. `Failed to get result for follow_path in node
+halt` occurred during Nav2 cancellation. The RViz TF extrapolation entries
+show transforms lagging the lookup request by tens of milliseconds in
+those examples. The capture contains no controller progress or collision
+failure for the affected cancellations. Pi logged startup only. Those
+historical samples cannot separate UART time, joint-sample scheduling,
+DDS delivery, executor delay and clock offset for each deadline miss.
+
+The new instrumentation reports joint inter-sample time, encoder query
+time, publish delay, DDS timing and executor timing while preserving the
+measurement stamp. The clock reserve remains 20 ms. Contemporary chrony
+checks found both hosts within 1 ms of their own NTP estimates; this
+post-event measurement cannot establish their offset during the incident.
+
+### Behavior
+
+- A temporary bridge-readiness flap on the same writer and command epoch
+  pauses motion while keeping the task. A changed epoch or writer,
+  sustained link loss, Cancel/STOP, or a hardware fault ends it. The
+  longer task-ownership check leaves the 230 ms motor-command deadman and
+  280/500 ms feedback limits in place.
+- Brief recoverable scan, odometry, TF and localization gaps can recover
+  in mock with the verified-contact option. Auto recovery checks
+  measured STOP, a stable feedback window, both costmaps, path validity
+  and a newly issued controller command. An internally canceled native
+  task can be reissued from the current waypoint. Ambiguous native
+  aborts and prolonged gaps remain paused for confirmation. Real auto
+  recovery defaults off and needs a qualified independent motor cutoff,
+  restart interlock and monitored E-stop input.
+- The global and local visualization topics are separate from Nav2 input.
+  They retain the last path during Pause and through waypoint transitions
+  and clear after the operator task terminates. Incoming paths use the
+  actual action dispatch time as a lower bound. The Dashboard keeps the
+  last projection through pauses even after TF cache expiry.
+- Mapping runs SLAM Toolbox without AMCL, and uses the same ROS domain
+  with a dedicated Manual source feeding the existing Pi bridge. The
+  bridge accepts exactly one command type per launch. Web Manual and
+  Keyboard Teleop use independent hold-to-drive inputs selected when
+  starting the Laptop. The Manual gate checks a circular footprint
+  of radius 0.28 m, a conservative 0.10 m translation envelope, rear and
+  rotational coverage, and scan freshness. Loss of input, coverage or
+  authorization stops movement and requires a fresh press.
+- SLAM saving uses Humble's map saver. Temporary output is published
+  as a new YAML/image pair, with overwrite rejection. Settings lists saved
+  maps and the active map name. Selection and saving use the Terminal
+  workflow. Dashboard Home and waypoints use the active canonical map
+  identifier. Legacy browser data migrates only for the original home map.
+
+### Speed candidates
+
+For straight motion use `RPM = 60 v / (2 pi × 0.0435)`. During a turn use
+`v ± 0.15 omega` for each wheel. Feasible RPP targets its 5.55 RPM re-entry
+floor, above the bridge's 5 RPM active floor. The existing normal choice
+and 0.050 m/s default remain available for commissioning.
+
+| Requested straight speed | Wheel RPM | Disposition |
+| --- | ---: | --- |
+| 0.030 m/s | 6.59 | Close to the floor on curved or regulated approach commands. Disabled for this release. |
+| 0.045 m/s | 9.88 | Existing Navigation setting and mock-tested Manual cap. |
+| 0.050 m/s | 10.98 | Existing default Navigation setting and mock-tested Manual cap. |
+| 0.060 m/s | 13.17 | Straight wheel speed fits the bridge ceiling. Combined rotation, trim and stopping clearance require a separate qualification. Disabled for this release. |
+
+At 0.25 rad/s the in-place wheel pair is approximately ±8.23 RPM.
+For higher caps, confirm loaded RPM, acceleration, braking distance,
+swept clearance, heading transitions and tracking error first.
+
+### Acceptance
+
+| Workload | Evidence |
+| --- | --- |
+| Navigation recovery | Ten consecutive Goals and a three-point FollowWaypoints route succeeded with actual Humble Nav2 and mock UART. Injected odom, odom TF, localization and scan loss recovered automatically using the mock E-stop opt-in. The manual-recovery workloads included invalid range metadata, repeated interruptions, delayed native results, and operator STOP. |
+| Path cleanup | The ROS visualization relay retained a nonempty path during Pause and cleared it after success, cancel and abort without republishing a stale path. The Dashboard and RViz use that relay. |
+| Manual | Mock ESP32 received all four directions, stopped on release and expired input, and rejected stale holds. Front, rear and turning envelopes refused commands with obstacles. An authenticated WebSocket applied 0.050 m/s, moved through the gate, stopped on release and disconnect, and rejected hold-only replay. Browser tests cover W/A/S/D, blur, a direction button and map-specific Home. |
+| SLAM | A fresh SLAM Toolbox session published an occupancy grid without AMCL. The standard saver wrote a 78 × 78, 0.05 m/pixel map, rejected overwrite, and Nav2 loaded the saved map after verified STOP and a mode restart in mock. |
+| Pi4 stationary | Native ARM64 overlay build passed. Pi Navigation and Mapping startup each used real LiDAR with UART connected to a PTY, verified STOP, and emitted zero ARM or velocity commands. Scans had 1080 beams and 12 m range. The tests did not energize the physical drivetrain. |
+| Physical motion | Manual movement, real-room mapping with motion, obstacle clearance, and real Auto Resume remain unqualified. Auto Resume and Manual motion are disabled by default on the deployed robot. |
+
+See [Quick Start](../QUICK_START.md) for the release commands and demonstration
+sequence. The Humble setup follows the standard SLAM/Nav2 division of
+map→odom ownership. [Articulated Robotics SLAM](https://articulatedrobotics.xyz/tutorials/mobile-robot/applications/slam/)
+[Articulated Robotics Nav2](https://articulatedrobotics.xyz/tutorials/mobile-robot/applications/nav2/)
