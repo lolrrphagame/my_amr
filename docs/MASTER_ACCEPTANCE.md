@@ -483,8 +483,8 @@ had produced a straight path. NavFn detoured and the goal succeeded.
 
 | Check | Result |
 | --- | --- |
-| Single goal and recoverable scan/odom/TF interruption | Verified STOP and explicit Resume in mock. A fresh scan with the recorded invalid `range_max` also caused STOP and required Resume. |
-| FollowWaypoints with multiple interruptions | Without an E-stop input, three points succeeded after explicit Resume. The test included a 3.2 s gap and checked the saved waypoint before each Resume. |
+| Single goal and recoverable scan/odom/TF interruption | Verified STOP and explicit Resume in mock. A fresh scan with the recorded invalid `range_max` also caused STOP and required Resume. A dedicated 90° turn completed after a scan interruption and explicit Resume. |
+| FollowWaypoints with multiple interruptions | Without an E-stop input, three points succeeded after explicit Resume. The test included a 3.2 s gap and checked the saved waypoint before each Resume. A separate 1.2 s gap with the simulated healthy contact also required explicit Resume. |
 | Verified E-stop behavior | Mock contact allowed native continuation across three short LiDAR interruptions. Opening the contact during a hold latched the fault and prevented motion. |
 | Operator Cancel, STOP and link loss | Cancellation, explicit STOP, an interrupted DDS command link and a lost authenticated WebSocket discarded a paused task without motion replay. |
 | RViz and native actions | The RViz GoalTool launched a goal in X11. Ten goals and a three-point `FollowWaypoints` mission succeeded. A separate paused `FollowWaypoints` test also passed with the active RViz panel lease. |

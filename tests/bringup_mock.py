@@ -606,8 +606,9 @@ def run(args):
             idle_ready()
             assert uart.commands['V'] == count
             print('PASS STOP discards a retained task', flush=True)
+        elif args.scenario == 'turn-resume':
             start = len(uart.velocities)
-            goal = send_goal(-.80)
+            goal = send_goal(0., yaw=math.pi / 2)
             assert goal.accepted
             observed(lambda: any(left * right < 0 for left, right in uart.velocities[start:]))
             (directory / 'pause-scan').touch()
@@ -619,7 +620,8 @@ def run(args):
             assert uart.commands['V'] == count
             resume_task()
             observed(lambda: uart.commands['V'] > count)
-            retire(goal)
+            result(goal, GoalStatus.STATUS_SUCCEEDED)
+            idle_ready()
             print('PASS scan interruption during rotation', flush=True)
         elif args.scenario == 'multi':
             if args.rviz:
@@ -1029,7 +1031,7 @@ if __name__ == '__main__':
         parser.add_argument('--scenario',
                             choices=('multi', 'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
-                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', *WAYPOINT_SCENARIOS,
+                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'turn-resume', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--domain', type=int, default=195, choices=range(2, 232),
