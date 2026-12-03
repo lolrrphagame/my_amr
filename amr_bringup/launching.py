@@ -229,11 +229,10 @@ def launch_description(role, default_mode):
                 if mode == 'navigation':
                     web = argument('web_control') == 'true'
                     if native:
-                        amcl = yaml_mapping(settings['amcl_params'])['amcl']['ros__parameters']
                         cmd = [sys.executable, '-Bu',
                                str(settings['control_dir'] / 'amr_navigation_velocity.py'),
                                '--library', velocity_library(),
-                               '--amcl-tolerance', str(amcl['transform_tolerance']),
+                               '--start-nav2',
                                '--map-file', str(settings['map'])]
                         if web:
                             cmd.append('--web-control')

@@ -1,5 +1,6 @@
 """Run the real Dashboard action client in an isolated bringup mock."""
 import os
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -29,8 +30,11 @@ def manual_socket(client, csrf, headers, monitor):
             ('left', 1., False), ('right', 1., True)):
         with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
             if direction == 'forward':
-                socket.send_json(dict(type='manual_speed', value=.05, csrf=csrf))
-                wait_for(lambda state: state.get('manual_speed') == .05)
+                socket.send_json(dict(type='manual_speed', linear=.05, angular=.20, csrf=csrf))
+                wait_for(lambda state: state.get('speed_settings', {}).get('confirmed') == (.05, .20))
+            elif direction == 'right':
+                socket.send_json(dict(type='manual_speed', restore=True, csrf=csrf))
+                wait_for(lambda state: state.get('speed_settings', {}).get('confirmed') == (.045, .25))
             socket.send_json(dict(packet, phase='start', direction=direction))
             running = False
             start = time.monotonic()
@@ -43,6 +47,11 @@ def manual_socket(client, csrf, headers, monitor):
                     assert current, (monitor.snapshot().get('reason'), drive)
                 elif current:
                     left, right = drive['requested_rpm']
+                    v, w = dict(forward=(.05, 0.), backward=(-.05, 0.),
+                                left=(0., .20), right=(0., -.25))[direction]
+                    scale = 60 / (2 * math.pi * .0435)
+                    assert math.isclose(left, (v - .150 * w) * scale, abs_tol=.01), drive
+                    assert math.isclose(right, (v + .150 * w) * scale, abs_tol=.01), drive
                     assert ((left > 0, right > 0) == {
                         'forward': (True, True), 'backward': (False, False),
                         'left': (False, True), 'right': (True, False),
@@ -92,6 +101,8 @@ def websocket_task(mode):
         accounts.create('test-operator', 'operator', password_hash('isolated-test-password'))
         os.environ.update(PBL4_ROBOT_MODE='ros2', APP_MODE='lan',
                           ALLOWED_HOSTS='robot.test', ALLOWED_ORIGINS='https://robot.test',
+                          ROBOT_CONFIG_PATH=str(Path(directory) / 'robot-config.json'),
+                          MISSION_DB_PATH=str(Path(directory) / 'missions.sqlite3'),
                           ACCOUNT_STORE_PATH=str(accounts.path))
         from app.main import app
 
@@ -108,6 +119,9 @@ def websocket_task(mode):
             with client.websocket_connect('wss://robot.test/ws/ros', headers=headers) as socket:
                 if mode == 'replacement':
                     replacement_socket(socket, csrf)
+                    return
+                if mode == 'speed':
+                    navigation_speed_socket(socket, csrf)
                     return
                 if mode == 'cancel-retained':
                     wait_sample(socket, csrf, lambda sample: (sample.get('navigation_task') or {}).get('resume_ready'))
@@ -209,6 +223,41 @@ def wait_sample(socket, csrf, predicate, seconds=25., allow_error=False):
     raise AssertionError(sample)
 
 
+def navigation_speed_socket(socket, csrf):
+    def wait(predicate, **kwargs):
+        return wait_sample(socket, csrf, predicate, **kwargs)
+
+    def send(kind, **payload):
+        socket.send_json(dict(type=kind, csrf=csrf, **payload))
+
+    def settings(sample):
+        return sample.get('speed_settings') or {}
+
+    for linear, angular in ((.045, .20), (.05, .25)):
+        wait(lambda sample: settings(sample).get('blocked') == '' and sample.get('ready'))
+        send('speed', linear=linear, angular=angular)
+        sample = wait(lambda sample: settings(sample).get('confirmed') == [linear, angular]
+                      and settings(sample).get('message') == 'Navigation speeds confirmed'
+                      and sample.get('pose') is not None)
+        before = sample['pose']
+        heading = before['yaw']
+        send('navigate', pose=dict(x=before['x'] + .65 * math.cos(heading),
+                                   y=before['y'] + .65 * math.sin(heading),
+                                   yaw=math.remainder(heading + .8, 2 * math.pi)))
+        wait(lambda sample: abs((sample.get('requested') or (0., 0.))[0] - linear) < .003)
+        send('speed', restore=True)
+        wait(lambda sample: 'Active mission' in sample.get('error', ''), allow_error=True)
+        wait(lambda sample: abs(abs((sample.get('requested') or (0., 0.))[1]) - angular) < .015,
+             seconds=30.)
+        wait(lambda sample: sample.get('web_result') == 'succeeded'
+             and sample.get('drive', {}).get('stop_verified') is True, seconds=40.)
+    send('speed', restore=True)
+    wait(lambda sample: settings(sample).get('confirmed') == [.05, .25]
+         and settings(sample).get('message') == 'Navigation speeds confirmed')
+    print('PASS atomic Nav2 speed Apply, readback, linear/rotation motion, active Goal lock and Restore Defaults',
+          flush=True)
+
+
 def replacement_socket(socket, csrf):
     def send(kind, **payload):
         socket.send_json(dict(type=kind, csrf=csrf, **payload))
@@ -259,7 +308,7 @@ def replacement_socket(socket, csrf):
 def main():
     mode = sys.argv[1]
     if mode in ('kill', 'disconnect', 'hold-stop', 'hold-resume', 'hold-disconnect', 'manual',
-                'replacement', 'cancel-retained'):
+                'replacement', 'cancel-retained', 'speed'):
         websocket_task(mode)
         return
     monitor = RosMonitor()

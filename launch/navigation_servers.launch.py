@@ -68,7 +68,7 @@ def navigation_servers(context):
     manager = Node(
         package='nav2_lifecycle_manager', executable='lifecycle_manager',
         name='lifecycle_manager_navigation', output='full',
-        parameters=[{'use_sim_time': False, 'autostart': True,
+        parameters=[{'use_sim_time': False, 'autostart': not managed,
                      'node_names': [name for _, name, _ in SERVERS]}],
     )
     return [*servers, manager]

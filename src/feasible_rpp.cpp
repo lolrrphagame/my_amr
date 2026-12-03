@@ -31,6 +31,16 @@ public:
     bool final_heading = false;
     {
       std::lock_guard<std::mutex> parameters_lock(mutex_);
+      // Humble supplies the latest transform, which can be cached after
+      // encoder updates stop. Validate the pose actually used by this cycle.
+      const rclcpp::Time measured_at(pose.header.stamp, clock_->get_clock_type());
+      const auto age = clock_->now() - measured_at;
+      const auto clock_skew = rclcpp::Duration::from_seconds(0.02);
+      if (measured_at.nanoseconds() == 0 || age + clock_skew < rclcpp::Duration(0, 0) ||
+        age + clock_skew > rclcpp::Duration(transform_tolerance_))
+      {
+        throw nav2_core::PlannerException("AMR encoder pose is stale or has an invalid timestamp");
+      }
       geometry_msgs::msg::Pose xy_tolerance;
       geometry_msgs::msg::Twist velocity_tolerance;
       if (use_rotate_to_heading_ && !global_plan_.poses.empty() && goal_checker &&

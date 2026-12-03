@@ -59,10 +59,11 @@ Open the HTTPS URL printed by Terminal 3 and sign in with the existing LAN accou
 The Dashboard monitors the RViz launch by default. For exclusive Web
 control, stop and relaunch Terminal 2 with `web_control:=true rviz:=false`.
 An Operator can then set the initial pose, wait for **READY** and submit a
-Goal, route or Home. If feedback pauses a task, keep the same authenticated
-operator connection and use **Resume mission** after feedback and verified
-STOP recover. **Cancel mission**, **Request STOP**, or lost Web control ends
-the task. The Pi bringup can stay running when switching interfaces.
+Goal, route or Home. Keep the authenticated Operator session during
+recovery. **Resume mission** queues confirmation when the task requires
+it. **Request STOP** and loss of Web ownership keep the task paused.
+**Cancel mission** ends it. The Pi bringup can stay running when switching
+interfaces.
 
 Brief LiDAR, odometry, TF and localization interruptions can recover
 automatically only after an independent motor cutoff, restart interlock
@@ -71,10 +72,10 @@ uses operator Resume. Once qualified, use both
 `estop_gpio:=/dev/gpiochipN:offset` and `auto_resume:=true` on Terminal 1.
 The monitored input uses the Ubuntu Humble `python3-libgpiod` 1.x binding,
 an active-high healthy 3.3 V signal and a pull-down. The bridge latches any
-edge or read failure. Long gaps and ambiguous native failures wait for
-operator Resume. STOP, Cancel, lost ownership and hardware faults end the
-retained task. RViz and Dashboard path overlays clear on completion and
-stay visible during a pause.
+edge or read failure. A safety event invalidates a queued Resume. A short
+loss of commands or status on the same verified DDS connection can recover
+when the contact is monitored. RViz and Dashboard path overlays clear on
+completion and stay visible during a pause.
 
 NavFn checks the active global path once per second. It computes a new path
 for a changed goal or a blocked path. The local controller continues to check

@@ -44,8 +44,8 @@ import yaml
 
 WAYPOINT_SCENARIOS = ('waypoint-scan', 'waypoint-loss', 'waypoint-link', 'waypoint-estop',
                       'waypoint-resume')
-WEB_SCENARIOS = ('web', 'web-scan', 'web-resume', 'web-replacement')
-FEEDBACK_FAULTS = ('pause-odom', 'pause-tf', 'invalid-scan', 'pause-command', 'pause-costmap')
+WEB_SCENARIOS = ('web', 'web-scan', 'web-resume', 'web-replacement', 'web-speed')
+FEEDBACK_FAULTS = ('invalid-scan', 'pause-command')
 PATH_SCENARIOS = ('path-yaw90', 'path-yaw180')
 
 
@@ -560,13 +560,22 @@ def run(args):
         if args.scenario == 'continuous':
             test_setup += (
                 "from geometry_msgs.msg import TwistStamped\n"
+                "from rclpy.node import Node\n"
                 f"pause_link = Path({str(directory / 'pause-link')!r})\n"
+                f"pause_status = Path({str(directory / 'pause-status')!r})\n"
+                f"pause_discovery = Path({str(directory / 'pause-discovery')!r})\n"
                 "send = Publisher.publish\n"
+                "publishers = Node.get_publishers_info_by_topic\n"
                 "def link(self, msg):\n"
                 "    if isinstance(msg, TwistStamped) and self.topic_name in "
                 "('/amr/cmd_vel', '/amr/navigation_cmd_vel') and pause_link.exists(): return\n"
+                "    if self.topic_name == '/amr_bridge/status' and pause_status.exists(): return\n"
                 "    return send(self, msg)\n"
+                "def lookup(self, topic, *args, **kwargs):\n"
+                "    if topic == '/amr/nav2_cmd_vel' and pause_discovery.exists(): return []\n"
+                "    return publishers(self, topic, *args, **kwargs)\n"
                 "Publisher.publish = link\n"
+                "Node.get_publishers_info_by_topic = lookup\n"
             )
         monitored = args.scenario in (*WAYPOINT_SCENARIOS[:-1], 'web-scan', 'auto-recovery', 'continuous')
         if args.scenario == 'delayed-result':
@@ -717,8 +726,10 @@ def run(args):
 
         bridge_started = 'stationary: UART/ESP32=linked' if legacy else 'UART startup complete'
         wait_for(lambda: log_has(robot_log, bridge_started), 20., 'Disarmed bridge unavailable')
-        not_ready = 'Waiting for public feedback' if legacy else 'localization valid=False'
-        wait_for(lambda: log_has(laptop_log, not_ready), 20., 'Expected readiness to wait for a pose')
+        not_ready = (('Waiting for public feedback',) if legacy else
+                     ('Initial pose or TF map', 'localization valid=False'))
+        wait_for(lambda: any(log_has(laptop_log, marker) for marker in not_ready), 20.,
+                 'Expected readiness to wait for a pose')
         assert not log_has(laptop_log, 'Navigation ready')
         assert uart.commands['ARM_CONT'] == uart.commands['V'] == 0
         duplicate = launch('navigation', directory / 'duplicate.log', env, *common, 'rviz:=false')
@@ -1014,24 +1025,29 @@ def run(args):
                                           lambda msg: values['angular'].append(msg.angular.z),
                                           qos_profile_sensor_data)
             started = time.monotonic()
-            goal = new_motion(3.20)
+            goal = new_motion(6.10)
             pending = goal.get_result_async()
             observed(lambda: retained().get('phase') == 'running')
             public_stamp = retained()['started_ns']
             stale_sample = Path(env['AMR_MOCK_STALE_SCAN'])
-            for key, gap in (('pause-odom', .2), ('pause-odom', .3934), ('pause-command', .4),
+            for key, gap in (('pause-odom', .2), ('pause-odom', .3934), ('pause-costmap', 1.2),
+                             ('pause-discovery', .4), ('pause-status', .6), ('pause-tf', .55), ('pause-command', .4),
                              ('pause-link', .30), ('pause-scan', .5911), ('pause-scan', .6),
                              ('pause-scan', 1.5), ('pause-scan', 3.), ('pause-scan', 10.)):
                 prior_attempt = retained()['dispatch_ns']
                 trigger = directory / key
+                before = uart.commands['V']
                 trigger.touch()
                 if key == 'pause-scan' and gap == .5911:
                     stale_sample.write_text('1.3444')
                 until = time.monotonic() + gap
                 held = False
+                stopped = False
                 while time.monotonic() < until:
                     rclpy.spin_once(goal_node, timeout_sec=.015)
                     held |= retained().get('phase') == 'paused'
+                    stopped |= not uart.firmware.running
+                updates_during_gap = uart.commands['V'] - before
                 trigger.unlink()
                 count = uart.commands['V']
                 observed(lambda: (retained().get('phase') == 'running' and uart.commands['V'] > count)
@@ -1041,9 +1057,10 @@ def run(args):
                     resume_task()
                     observed(lambda: uart.commands['V'] > count, 15.)
                 assert not pending.done() and retained()['started_ns'] == public_stamp
-                episodes.append(dict(source=key, injection_s=gap, observed_hold=held,
+                episodes.append(dict(source=key, injection_s=gap, observed_hold=held, stopped=stopped,
+                                     velocity_updates=updates_during_gap,
                                      same_native=retained()['dispatch_ns'] == prior_attempt))
-            assert response(pending, 100.).status == GoalStatus.STATUS_SUCCEEDED
+            assert response(pending, 180.).status == GoalStatus.STATUS_SUCCEEDED
             verified_stop()
             idle_ready()
 
@@ -1061,30 +1078,43 @@ def run(args):
                 stamps = values[topic]
                 metrics[topic + '_interval_ms'] = stats([b - a for a, b in zip(stamps, stamps[1:]) if b >= a])
             signs = [math.copysign(1, value) for value in values['angular'] if abs(value) > 1e-6]
+            elapsed = time.monotonic() - started
+            cancellations = laptop_log.read_text().count('[bt_navigator]: Goal canceled')
+            feedback_expired = robot_log.read_text().count('NAVIGATION_FEEDBACK_EXPIRED')
             print(json.dumps(dict(
-                elapsed_s=round(time.monotonic() - started, 2), goals_completed=1, goals_lost=0,
+                elapsed_s=round(elapsed, 2), goals_completed=1, goals_lost=0,
                 native_attempts=len(native_attempts), stops=stopping, confirmations=confirmations,
-                native_canceled=laptop_log.read_text().count('[bt_navigator]: Goal canceled'),
+                native_canceled=cancellations,
                 command_expired=robot_log.read_text().count('NAVIGATION_COMMAND_EXPIRED'),
-                feedback_expired=robot_log.read_text().count('NAVIGATION_FEEDBACK_EXPIRED'),
+                feedback_expired=feedback_expired,
                 angular_reversals=sum(a != b for a, b in zip(signs, signs[1:])),
                 intervals=metrics, episodes=episodes)), flush=True)
             if args.expect_continuous:
-                assert confirmations == 0
+                assert elapsed >= 120., elapsed
+                assert confirmations == cancellations == feedback_expired == 0
                 assert any(case['observed_hold'] and case['same_native'] for case in episodes)
+                for case in episodes:
+                    if case['source'] in ('pause-odom', 'pause-costmap', 'pause-discovery'):
+                        assert not case['observed_hold'] and not case['stopped'] and case['same_native'], case
+                        assert case['velocity_updates'] > 0, case
+                    if case['source'] == 'pause-tf':
+                        assert case['stopped'] and case['same_native'], case
         elif args.scenario == 'auto-recovery':
             goal = new_motion(.85)
             pending = goal.get_result_async()
             pid = int(re.search(r'\[amcl-\d+\]: process started with pid \[(\d+)\]',
                                 laptop_log.read_text()).group(1))
-            for label in ('pause-odom', 'pause-tf', 'localization', 'pause-scan'):
+            observed(lambda: retained().get('started_ns'))
+            task_started = retained()['started_ns']
+            for label in ('pause-tf', 'localization', 'pause-scan'):
                 injection = directory / label
                 try:
                     if label == 'localization':
                         os.kill(pid, signal.SIGSTOP)
                     else:
                         injection.touch()
-                    observed(lambda: retained().get('phase') == 'paused')
+                    observed(lambda: (readiness.get('drive', {}).get('stop_verified')
+                                     and not uart.firmware.running and not uart.firmware.armed))
                 finally:
                     if label == 'localization':
                         os.kill(pid, signal.SIGCONT)
@@ -1092,7 +1122,8 @@ def run(args):
                         injection.unlink(missing_ok=True)
                 verified_stop()
                 count = uart.commands['V']
-                assert not pending.done()
+                assert not pending.done() and retained()['started_ns'] == task_started
+                assert not retained().get('resume_ready')
                 observed(lambda: retained().get('phase') == 'running'
                          and uart.commands['V'] > count, 8.)
                 print(f'PASS automatic {label} recovery with verified mock E-stop', flush=True)
@@ -1116,7 +1147,7 @@ def run(args):
             resume_task()
             result(goal, GoalStatus.STATUS_SUCCEEDED, 30.)
             idle_ready()
-            print('PASS a temporary bridge readiness flap on the same epoch retains the goal', flush=True)
+            print('PASS a temporary bridge readiness flap on the same writer retains the goal', flush=True)
         elif args.scenario == 'delayed-result':
             goal = new_motion(.50)
             pause = directory / 'pause-scan'
@@ -1315,7 +1346,15 @@ def run(args):
                     return subprocess.Popen([python, runner, kind], env=web_env,
                                             stdout=trace, stderr=subprocess.STDOUT)
 
-            if args.scenario == 'web-replacement':
+            if args.scenario == 'web-speed':
+                web_process = web_task('speed')
+                assert web_process.wait(140.) == 0
+                verified_stop()
+                assert uart.velocities
+                assert max(abs(rpm) for pair in uart.velocities for rpm in pair) <= 15.
+                assert not log_has(robot_log, 'LOW_SPEED_INHIBITED')
+                print('PASS authenticated speed settings reached mock UART within wheel limits', flush=True)
+            elif args.scenario == 'web-replacement':
                 web_process = web_task('replacement')
                 assert web_process.wait(100.) == 0
                 verified_stop()
