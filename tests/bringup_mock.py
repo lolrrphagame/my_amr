@@ -557,10 +557,11 @@ def run(args):
                 "VelocityReader.read = read\n"
                 "amr_ground_protocol.metadata_executor = executor\n"
             )
-        if args.scenario == 'continuous':
+        if args.scenario in ('continuous', 'bridge-status-gap'):
             test_setup += (
                 "from geometry_msgs.msg import TwistStamped\n"
                 "from rclpy.node import Node\n"
+                "from rclpy.publisher import Publisher\n"
                 f"pause_link = Path({str(directory / 'pause-link')!r})\n"
                 f"pause_status = Path({str(directory / 'pause-status')!r})\n"
                 f"pause_discovery = Path({str(directory / 'pause-discovery')!r})\n"
@@ -1053,9 +1054,14 @@ def run(args):
                 if drive.get('state') == 'STOPPING' and previous_drive != 'STOPPING':
                     stopping += 1
                 previous_drive = drive.get('state')
-                for key in ('uart_query_ms', 'uart_velocity_ms', 'command_dds_ms', 'command_to_uart_ms'):
+                for key in ('uart_query_ms', 'uart_velocity_ms', 'command_dds_ms', 'command_to_uart_ms',
+                            'loop_interval_ms', 'loop_duration_ms'):
                     if drive.get(key) is not None:
                         values[key].append(drive[key])
+                if data.get('bridge_status_age_ms') is not None:
+                    values['bridge_status_age_ms'].append(data['bridge_status_age_ms'])
+                if data.get('bridge_status_fresh') is False:
+                    values['bridge_status_stale_ticks'].append(1)
 
             def motor_command(msg):
                 if not (msg.twist.linear.x or msg.twist.angular.z):
@@ -1083,7 +1089,7 @@ def run(args):
             public_stamp = retained()['started_ns']
             stale_sample = Path(env['AMR_MOCK_STALE_SCAN'])
             for key, gap in (('pause-odom', .2), ('pause-odom', .3934), ('pause-costmap', 1.2),
-                             ('pause-discovery', .4), ('pause-status', .6), ('pause-tf', .55), ('pause-command', .4),
+                             ('pause-discovery', .4), ('pause-status', 3.1), ('pause-tf', .55), ('pause-command', .4),
                              ('pause-link', .30), ('pause-scan', .5911), ('pause-scan', .6),
                              ('pause-scan', 1.5), ('pause-scan', 3.), ('pause-scan', 10.)):
                 prior_attempt = retained()['dispatch_ns']
@@ -1100,6 +1106,10 @@ def run(args):
                     held |= retained().get('phase') == 'paused'
                     stopped |= not uart.firmware.running
                 updates_during_gap = uart.commands['V'] - before
+                if key == 'pause-status' and args.expect_continuous:
+                    assert not held and not stopped, (
+                        'bridge status telemetry alone interrupted an active native Goal')
+                    assert updates_during_gap > 0, 'no fresh motor commands reached the local watchdog'
                 if key == 'pause-command' and args.expect_continuous:
                     observed(lambda: readiness.get('drive', {}).get('stop_verified') and
                              readiness['drive'].get('last_revoke_reason') == 'NAVIGATION_COMMAND_EXPIRED')
@@ -1130,7 +1140,9 @@ def run(args):
 
             metrics = {key: stats(values[key]) for key in (
                 'uart_query_ms', 'uart_velocity_ms', 'command_dds_ms',
-                'command_to_uart_ms', 'command_observed_ms')}
+                'command_to_uart_ms', 'command_observed_ms', 'bridge_status_age_ms',
+                'loop_interval_ms', 'loop_duration_ms')}
+            metrics['bridge_status_stale_ticks'] = len(values['bridge_status_stale_ticks'])
             for topic in ('/joint_states', '/odom', '/scan'):
                 stamps = values[topic]
                 metrics[topic + '_interval_ms'] = stats([b - a for a, b in zip(stamps, stamps[1:]) if b >= a])
@@ -1225,6 +1237,35 @@ def run(args):
             result(goal, GoalStatus.STATUS_SUCCEEDED, 30.)
             idle_ready()
             print('PASS executing native action requests motion while the held bridge receives only zero', flush=True)
+        elif args.scenario == 'bridge-status-gap':
+            goal = new_motion(.50)
+            pending = goal.get_result_async()
+            observed(lambda: retained().get('native_status') == 'executing')
+            observed(lambda: uart.firmware.running)
+            dispatch = retained()['dispatch_ns']
+            before = uart.commands['V']
+            missing = directory / 'pause-status'
+            missing.touch()
+            held = stopped = False
+            until = time.monotonic() + 4.2
+            try:
+                while time.monotonic() < until:
+                    rclpy.spin_once(goal_node, timeout_sec=.015)
+                    held |= retained().get('phase') == 'paused'
+                    stopped |= not uart.firmware.running
+                assert not held and not stopped, (
+                    'status gap beyond its admission freshness bound interrupted an executing Goal')
+                assert uart.commands['V'] > before, 'Pi local watchdog stopped receiving fresh commands'
+                assert retained()['native_status'] == 'executing'
+                assert retained()['dispatch_ns'] == dispatch and not pending.done()
+                assert not retained().get('resume_ready')
+            finally:
+                missing.unlink(missing_ok=True)
+            assert response(pending, 35.).status == GoalStatus.STATUS_SUCCEEDED
+            verified_stop()
+            idle_ready()
+            print('PASS 4.2 s Bridge-status gap kept the pinned active session moving; no STOP or Resume',
+                  flush=True)
         elif args.scenario == 'delayed-result':
             goal = new_motion(.50)
             pause = directory / 'pause-scan'
@@ -1830,7 +1871,7 @@ if __name__ == '__main__':
                             choices=('continuous', 'multi', 'master-cycle', 'pi-restart', 'supervisor-restart',
                                      'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
-                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'visualization', 'turn-resume', 'narrow', 'obstacle-recovery', 'manual-mapping', 'manual-web', 'manual-keyboard-ui', *WAYPOINT_SCENARIOS,
+                                     'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'bridge-status-gap', 'visualization', 'turn-resume', 'narrow', 'obstacle-recovery', 'manual-mapping', 'manual-web', 'manual-keyboard-ui', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),
                             default='multi')
         parser.add_argument('--expect-continuous', action='store_true')
