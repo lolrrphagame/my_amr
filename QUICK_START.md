@@ -36,10 +36,10 @@ cd ~/Projects/PBL4_Dashboard
    panel shows the lifecycle status of the Nav2 servers. Send a **Nav2 Goal**
    or select **Waypoint Mode**.
 3. During a feedback interruption, **AMR Drive** shows **NAVIGATION PAUSED**.
-   With the current Pi wiring, wait for **Resume navigation** in that panel
-   to become available, then click it once. The task retains the target or
-   starts from the first unfinished waypoint. **Request STOP** or Nav2
-   **Cancel** discards the task. Closing RViz also ends its control lease.
+   The task continues automatically when the same robot session and safe
+   inputs are verified. The task resumes at its first unfinished waypoint.
+   **Request STOP** retains the task for explicit confirmation. Nav2
+   **Cancel** ends the task. Closing RViz ends its control lease.
 4. For shutdown, press Ctrl+C on the Laptop and then on the Pi. Check the Pi
    for **Final STOP and stationary feedback verified**.
 
@@ -65,17 +65,15 @@ it. **Request STOP** and loss of Web ownership keep the task paused.
 **Cancel mission** ends it. The Pi bringup can stay running when switching
 interfaces.
 
-Brief LiDAR, odometry, TF and localization interruptions can recover
-automatically only after an independent motor cutoff, restart interlock
-and feedback contact have been physically verified. The current Pi wiring
-uses operator Resume. Once qualified, use both
-`estop_gpio:=/dev/gpiochipN:offset` and `auto_resume:=true` on Terminal 1.
-The monitored input uses the Ubuntu Humble `python3-libgpiod` 1.x binding,
-an active-high healthy 3.3 V signal and a pull-down. The bridge latches any
-edge or read failure. A safety event invalidates a queued Resume. A short
-loss of commands or status on the same verified DDS connection can recover
-when the contact is monitored. RViz and Dashboard path overlays clear on
-completion and stay visible during a pause.
+The robot's master switch cuts power to the motors, Pi and ESP32. A
+temporary feedback or command interruption can recover on the same
+verified bridge, firmware and operator session. A restart, fault or
+operator STOP requires explicit authorization once safe. The deployed
+robot uses the three terminal commands above without extra GPIO arguments.
+If a different robot is fitted with a monitored E-stop, its contact
+continues to latch faults. Its optional `auto_resume:=true` also
+requires session continuity for ordinary recovery. RViz and Dashboard
+path overlays stay visible during a pause and clear on completion.
 
 NavFn checks the active global path once per second. It computes a new path
 for a changed goal or a blocked path. The local controller continues to check

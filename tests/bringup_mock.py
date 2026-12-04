@@ -577,7 +577,7 @@ def run(args):
                 "Publisher.publish = link\n"
                 "Node.get_publishers_info_by_topic = lookup\n"
             )
-        monitored = args.scenario in (*WAYPOINT_SCENARIOS[:-1], 'web-scan', 'auto-recovery', 'continuous')
+        monitored = args.scenario in ('waypoint-estop',)
         if args.scenario == 'delayed-result':
             test_setup += (
                 "from amr_navigation_task import NavigationTasks\n"
@@ -826,6 +826,7 @@ def run(args):
                 assert predicate(), dict(readiness)
 
             resume_client = goal_node.create_client(Trigger, '/amr/resume_navigation')
+            stop_client = goal_node.create_client(Trigger, '/amr/stop_navigation')
 
             def retained():
                 return readiness.get('task') or {}
@@ -918,6 +919,7 @@ def run(args):
                     for index, gap in enumerate(gaps):
                         observed(lambda: retained().get('waypoint', 0) >= index + 1, 22.)
                         count = interrupt()
+                        assert response(stop_client.call_async(Trigger.Request()), 3.).success
                         waypoint = retained()['waypoint']
                         time.sleep(gap)
                         scan_pause.unlink()
@@ -977,6 +979,55 @@ def run(args):
                     print('PASS E-stop press/release during hold stays latched, no automatic motion', flush=True)
             finally:
                 scan_pause.unlink(missing_ok=True)
+        elif args.scenario in ('master-cycle', 'pi-restart', 'supervisor-restart'):
+            goal = new_motion(.95)
+            pending = goal.get_result_async()
+            observed(lambda: retained().get('native_status') == 'executing')
+            mission = retained()['started_ns']
+            old_frame = readiness['drive']['command_frame']
+            old_boot = readiness['drive']['boot_id']
+            if args.scenario == 'supervisor-restart':
+                stop(laptop)
+                verified_stop()
+                counts = uart.commands['ARM_CONT'], uart.commands['V']
+                laptop_log = directory / 'laptop-restart.log'
+                laptop = launch('navigation', laptop_log, env, *common, *nav_args, 'rviz:=false')
+                observed(lambda: readiness.get('drive', {}).get('command_frame') == old_frame
+                         and not retained())
+            else:
+                if args.scenario == 'master-cycle':
+                    bridge_pid = int(re.search(r'\[motor_bridge-\d+\]: process started with pid \[(\d+)\]',
+                                               robot_log.read_text()).group(1))
+                    os.kill(bridge_pid, signal.SIGKILL)
+                    robot.wait(timeout=12.)
+                    # Cutting the master supply also cuts motor output. A
+                    # new firmware session starts on a new simulated port.
+                    uart.close()
+                    uart = MockUart(args.checkout)
+                    uart.firmware.boot = '112233ff'
+                    settings = yaml.safe_load(config.read_text())
+                    settings['serial_port'] = uart.path
+                    config.write_text(yaml.safe_dump(settings))
+                else:
+                    stop(robot)
+                verified_stop()
+                counts = uart.commands['ARM_CONT'], uart.commands['V']
+                robot_log = directory / 'pi-restart.log'
+                robot = launch('robot_bringup', robot_log, env, *common, *pi_args)
+                observed(lambda: retained().get('resume_ready'), 20.)
+                assert retained()['started_ns'] == mission and not pending.done()
+                assert readiness['drive']['command_frame'] != old_frame
+                assert (readiness['drive']['boot_id'] != old_boot) == (args.scenario == 'master-cycle')
+            until = time.monotonic() + 1.
+            while time.monotonic() < until:
+                rclpy.spin_once(goal_node, timeout_sec=.05)
+            assert counts == (uart.commands['ARM_CONT'], uart.commands['V'])
+            verified_stop()
+            if args.scenario != 'supervisor-restart':
+                resume_task()
+                observed(lambda: uart.commands['V'] > counts[1])
+                retire(goal)
+            print(f'PASS {args.scenario}: restart left motors disarmed without fresh operator authorisation', flush=True)
         elif args.scenario == 'continuous':
             from amr_ground_protocol import CommandStamp
             from geometry_msgs.msg import Twist, TwistStamped
@@ -1010,7 +1061,7 @@ def run(args):
                 if not (msg.twist.linear.x or msg.twist.angular.z):
                     return
                 stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
-                if msg.header.frame_id != 'base_link':
+                if msg.header.frame_id.startswith('amr-pi/'):
                     stamp = CommandStamp.from_header(msg.header).source_ns
                 values['command_observed_ms'].append((time.time_ns() - stamp) / 1e6)
 
@@ -1028,6 +1079,7 @@ def run(args):
             goal = new_motion(6.10)
             pending = goal.get_result_async()
             observed(lambda: retained().get('phase') == 'running')
+            assert readiness['drive']['estop_monitored'] is False
             public_stamp = retained()['started_ns']
             stale_sample = Path(env['AMR_MOCK_STALE_SCAN'])
             for key, gap in (('pause-odom', .2), ('pause-odom', .3934), ('pause-costmap', 1.2),
@@ -1048,6 +1100,11 @@ def run(args):
                     held |= retained().get('phase') == 'paused'
                     stopped |= not uart.firmware.running
                 updates_during_gap = uart.commands['V'] - before
+                if key == 'pause-command' and args.expect_continuous:
+                    observed(lambda: readiness.get('drive', {}).get('stop_verified') and
+                             readiness['drive'].get('last_revoke_reason') == 'NAVIGATION_COMMAND_EXPIRED')
+                    assert retained()['native_status'] == 'executing' and not pending.done()
+                    assert not retained().get('resume_ready')
                 trigger.unlink()
                 count = uart.commands['V']
                 observed(lambda: (retained().get('phase') == 'running' and uart.commands['V'] > count)
@@ -1130,7 +1187,8 @@ def run(args):
                 assert not retained().get('resume_ready')
                 observed(lambda: retained().get('phase') == 'running'
                          and uart.commands['V'] > count, 8.)
-                print(f'PASS automatic {label} recovery with verified mock E-stop', flush=True)
+                assert readiness['drive']['estop_monitored'] is False
+                print(f'PASS automatic {label} recovery on the no-E-stop profile', flush=True)
             assert response(pending, 45.).status == GoalStatus.STATUS_SUCCEEDED
             idle_ready()
         elif args.scenario == 'bridge-flap':
@@ -1163,7 +1221,7 @@ def run(args):
                 assert readiness['drive']['command_link_live'] and not pending.done()
             finally:
                 flap.unlink(missing_ok=True)
-            resume_task()
+            assert not retained().get('resume_ready')
             result(goal, GoalStatus.STATUS_SUCCEEDED, 30.)
             idle_ready()
             print('PASS executing native action requests motion while the held bridge receives only zero', flush=True)
@@ -1174,6 +1232,7 @@ def run(args):
                 pause.touch()
                 observed(lambda: retained().get('phase') == 'paused')
                 verified_stop()
+                assert response(stop_client.call_async(Trigger.Request()), 3.).success
                 pause.unlink()
                 count = uart.commands['V']
                 resume_task()
@@ -1195,7 +1254,6 @@ def run(args):
             verified_stop()
             assert plotted[-1].poses
             scan_pause.unlink()
-            resume_task()
             result(goal, GoalStatus.STATUS_SUCCEEDED)
             observed(lambda: plotted and not plotted[-1].poses)
             idle_ready()
@@ -1234,10 +1292,8 @@ def run(args):
                     assert not response(resume_client.call_async(Trigger.Request()), 3.).success
                 finally:
                     injected.unlink(missing_ok=True)
-                observed(lambda: retained().get('resume_ready'))
-                assert uart.commands['V'] == count
-                resume_task()
                 observed(lambda: uart.commands['V'] > count)
+                assert not retained().get('resume_ready')
                 if case == 'pause-scan':
                     result(goal, GoalStatus.STATUS_SUCCEEDED)
                     # Drive future cases away from the completed pose.
@@ -1247,7 +1303,7 @@ def run(args):
                 else:
                     retire(goal)
                 idle_ready()
-                print(f'PASS {case}: verified STOP and explicit Resume', flush=True)
+                print(f'PASS {case}: verified STOP and automatic continuation', flush=True)
             goal = new_motion(.95)
             pending = goal.get_result_async()
             (directory / 'pause-scan').touch()
@@ -1271,9 +1327,6 @@ def run(args):
             verified_stop()
             count = uart.commands['V']
             (directory / 'pause-scan').unlink()
-            observed(lambda: retained().get('resume_ready'))
-            assert uart.commands['V'] == count
-            resume_task()
             observed(lambda: uart.commands['V'] > count)
             result(goal, GoalStatus.STATUS_SUCCEEDED)
             idle_ready()
@@ -1496,12 +1549,11 @@ def run(args):
                 assert not pending.done()
             finally:
                 obstacle.unlink()
-            resume_task()
             observed(lambda: uart.commands['V'] > count)
             result(goal, GoalStatus.STATUS_SUCCEEDED, 65.)
             verified_stop()
             idle_ready()
-            print('PASS temporary obstacle retained Goal until fresh path and explicit Resume', flush=True)
+            print('PASS temporary obstacle retained Goal until fresh path', flush=True)
         elif args.scenario in ('through', 'waypoints'):
             kind, name = (NavigateThroughPoses, '/navigate_through_poses') if args.scenario == 'through' else (
                 FollowWaypoints, '/follow_waypoints')
@@ -1775,7 +1827,8 @@ if __name__ == '__main__':
         parser.add_argument('--startup-only', action='store_true')
         parser.add_argument('--stationary-only', action='store_true')
         parser.add_argument('--scenario',
-                            choices=('continuous', 'multi', 'source-loss', 'transport-loss', 'lidar-loss',
+                            choices=('continuous', 'multi', 'master-cycle', 'pi-restart', 'supervisor-restart',
+                                     'source-loss', 'transport-loss', 'lidar-loss',
                                      'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
                                      'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'visualization', 'turn-resume', 'narrow', 'obstacle-recovery', 'manual-mapping', 'manual-web', 'manual-keyboard-ui', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),

@@ -90,8 +90,8 @@ def pi_actions(settings, mode, legacy, logs, *, native, stationary, manual_motio
         if settings.get('estop_gpio'):
             command.extend(['--estop-gpio', str(settings['estop_gpio'])])
         if settings.get('auto_resume') in (True, 'true'):
-            if mode != 'navigation' or not settings.get('estop_gpio'):
-                raise ValueError('auto_resume requires Navigation and a verified estop_gpio')
+            if mode != 'navigation':
+                raise ValueError('auto_resume requires Navigation')
             command.append('--auto-resume')
         return [lidar, ExecuteProcess(cmd=command, name='motor_bridge',
                                       output='full', sigterm_timeout='8')]

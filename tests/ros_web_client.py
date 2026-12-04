@@ -161,7 +161,7 @@ def websocket_task(mode):
                             raise RuntimeError('Dashboard did not report the LiDAR hold')
                         if mode == 'hold-resume':
                             assert sample['paths_stale'] and sample['global_plan'] and sample['navigation_task']['poses'][0]['x'] == target, sample
-                        if mode == 'hold-stop':
+                        if mode in ('hold-stop', 'hold-resume'):
                             socket.send_json({'type': 'stop', 'csrf': csrf})
                             for _ in range(20):
                                 sample = socket.receive_json()
