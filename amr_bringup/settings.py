@@ -109,10 +109,10 @@ def configuration(path, mode, role, overrides=None, *, native=False):
         control = settings.get('control_dir', settings[role + '_control'])
         directory = Path(control).expanduser().resolve()
         if role == 'pi':
-            files = ('amr_navigation_bridge.py',) if native else (
+            files = ('amr_navigation_bridge.py', 'amr_diagnostics.py') if native else (
                 'amr_ros2_bridge_v3_3.py', 'tools/amr_cmd_vel_adapter.py')
         else:
-            files = ('amr_odom_from_joints.py',)
+            files = ('amr_odom_from_joints.py', 'amr_diagnostics.py')
             if native:
                 files += ('amr_navigation_velocity.py' if mode == 'navigation' else 'amr_manual_velocity.py',)
         for item in files:

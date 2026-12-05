@@ -73,9 +73,14 @@ geometry, including the 300 ms firmware watchdog and 230 ms movement deadman.
 
 ## Deployment
 
-Keep motor power physically isolated and obtain the operator's confirmation.
-Close prior bringup and confirm final STOP before replacing the deployed
-files. Keep the existing profiles in `~/.config/my_amr/phase6f1.yaml`. In
+The robot has one master switch that powers or disconnects the motors,
+Raspberry Pi 4 and ESP32-S3 together; it has no separate motor-power
+isolator or independent physical E-stop. Close prior bringup and confirm
+final STOP before replacing deployed files. If Pi access requires the master
+switch on, a supervisor must remain at the switch, keep motion activation
+closed, and stop if the robot does not remain stationary. Obtain the
+site/operator approval required for this powered staging procedure before
+deployment. Keep the existing profiles in `~/.config/my_amr/phase6f1.yaml`. In
 particular, the laptop uses `pi_setup: ~/robot_ws/install-phase6f1/setup.bash`
 and the Pi uses `pi_control: ~/amr_uart_v33_phase6f1`. The new authorization
 default comes from the package YAML. `session_seconds` supplies the per-Goal
@@ -99,6 +104,9 @@ amr_backup=$($amr_ssh -n "$amr_pi" '
     cp -a "$HOME/robot_ws/src_phase6f1/my_amr/config/bringup.yaml" "$backup/"
     cp -a "$HOME/robot_ws/src_phase6f1/my_amr/launch/navigation_servers.launch.py" "$backup/"
     cp -a "$HOME/amr_uart_v33_phase6f1"/amr_ros2_bridge_v3_{2,3}.py "$backup/"
+    if [ -f "$HOME/amr_uart_v33_phase6f1/amr_diagnostics.py" ]; then
+        cp -a "$HOME/amr_uart_v33_phase6f1/amr_diagnostics.py" "$backup/"
+    fi
     cp -a "$HOME/amr_uart_v33_phase6f1/tools/amr_cmd_vel_adapter.py" "$backup/"
     printf "%s\n" "$backup"
 ')
@@ -108,6 +116,8 @@ cd ~/dev_ws/src/my_amr
 rsync -aR -e "$amr_ssh" ./amr_bringup/*.py ./config/bringup.yaml \
     ./launch/navigation_servers.launch.py "$amr_pi:robot_ws/src_phase6f1/my_amr/"
 rsync -a -e "$amr_ssh" "$amr_control"/amr_ros2_bridge_v3_{2,3}.py \
+    "$amr_pi:amr_uart_v33_phase6f1/"
+rsync -a -e "$amr_ssh" "$amr_control/amr_diagnostics.py" \
     "$amr_pi:amr_uart_v33_phase6f1/"
 rsync -a -e "$amr_ssh" "$amr_control/tools/amr_cmd_vel_adapter.py" \
     "$amr_pi:amr_uart_v33_phase6f1/tools/"
@@ -126,15 +136,21 @@ ros2 pkg executables rplidar_ros
 PI
 ```
 
-Keep motor power isolated. Start the three terminals in the [Quick Start](../QUICK_START.md)
-and run Terminal 3 with `--stationary-only`. Confirm the 120 s checks, final
-STOP, and passive LiDAR/telemetry. A powered motion demo needs separate
-operator approval.
+With the master switch on, the motors, Pi and ESP32 are all powered. Start the
+three terminals in the [Quick Start](../QUICK_START.md) and run Terminal 3
+with `--stationary-only`. A supervisor must remain at the master switch.
+Confirm the 120 s checks, final STOP, and passive LiDAR/telemetry. Do not
+grant motion during this verification. A powered motion test needs a separate
+reviewed procedure and operator approval; the master switch is the only
+physical way described here to remove power from the robot.
 
 ### Rollback
 
-With motor power isolated and bringup closed, set `amr_backup` in the same
-laptop shell to the Pi backup path printed above. Restore the saved files.
+With bringup closed and the supervisor at the master switch, set `amr_backup`
+in the same laptop shell to the Pi backup path printed above. The master
+switch controls motors, Pi and ESP32 together; rollback over SSH therefore
+requires powered staging under the same stationary supervision. Restore the
+saved files.
 
 ```bash
 test -n "$amr_backup"
@@ -226,7 +242,10 @@ The public feedback window and Pi stationary ownership/clock window both
 passed 120 s. Maximum measured ages were 271.08 ms for scans, 110.34 ms
 for odometry and 264.12 ms for localization. The Pi verified final STOP and
 returned to READ_ONLY while the LiDAR and laptop navigation stack remained
-up. The trial ran with motor power isolated and without a movement grant.
+up. The trial remained stationary and without a movement grant. The
+historical note “motor power isolated” does not establish an independent
+motor-only isolator; the master switch powers or disconnects motors, Pi and
+ESP32 together.
 
 On deliberate shutdown, the Pi again verified final STOP. The LiDAR and
 supervisor exited cleanly, and both serial devices were free. The laptop

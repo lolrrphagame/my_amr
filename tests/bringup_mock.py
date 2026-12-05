@@ -894,11 +894,13 @@ def run(args):
                     observed(lambda: retained().get('waypoint') == 2, 18.)
                     for gap in (.20, .50, 1., 3., 10.):
                         count = interrupt()
+                        stopped_ticks = tuple(uart.firmware.ticks)
                         assert retained()['waypoint'] == 2
                         time.sleep(gap)
                         assert not pending.done() and uart.commands['V'] == count
                         scan_pause.unlink()
-                        observed(lambda: readiness.get('ready') and uart.commands['V'] > count, 10.)
+                        observed(lambda: readiness.get('ready') and uart.commands['V'] > count
+                                 and tuple(uart.firmware.ticks) != stopped_ticks, 10.)
                     outcome = response(pending, 55.)
                     assert outcome.status == GoalStatus.STATUS_SUCCEEDED and not outcome.result.missed_waypoints
                     verified_stop()
@@ -929,8 +931,10 @@ def run(args):
                         assert retained()['native_status'] in ('accepted', 'executing', 'canceled', 'aborted')
                         assert retained()['waypoint'] == waypoint
                         assert uart.commands['V'] == count
+                        stopped_ticks = tuple(uart.firmware.ticks)
                         resume_task()
-                        observed(lambda: uart.commands['V'] > count)
+                        observed(lambda: uart.commands['V'] > count
+                                 and tuple(uart.firmware.ticks) != stopped_ticks)
                     outcome = response(pending, 45.)
                     assert outcome.status == GoalStatus.STATUS_SUCCEEDED and not outcome.result.missed_waypoints
                     verified_stop()
@@ -1195,10 +1199,12 @@ def run(args):
                             injection.unlink(missing_ok=True)
                 verified_stop()
                 count = uart.commands['V']
+                stopped_ticks = tuple(uart.firmware.ticks)
                 assert not pending.done() and retained()['started_ns'] == task_started
                 assert not retained().get('resume_ready')
                 observed(lambda: retained().get('phase') == 'running'
-                         and uart.commands['V'] > count, 8.)
+                         and uart.commands['V'] > count
+                         and tuple(uart.firmware.ticks) != stopped_ticks, 8.)
                 assert readiness['drive']['estop_monitored'] is False
                 print(f'PASS automatic {label} recovery on the no-E-stop profile', flush=True)
             assert response(pending, 45.).status == GoalStatus.STATUS_SUCCEEDED
