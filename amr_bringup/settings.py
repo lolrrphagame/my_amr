@@ -42,6 +42,31 @@ PUBLIC_ARGUMENTS = ('public_domain', 'private_domain', 'pi', 'laptop', 'control_
 ROBOT_ARGUMENTS = ('serial_port', 'lidar_port', 'lidar_baud', 'lidar_scan_mode', 'session_seconds',
                    'estop_gpio', 'auto_resume')
 NAV_ARGUMENTS = ('map', 'amcl_params', 'nav2_params', 'nav_bt')
+NATIVE_PI_FILES = (
+    'amr_navigation_bridge.py', 'amr_diagnostics.py', 'amr_ground_protocol.py',
+    'amr_manual_safety.py', 'amr_manual_velocity.py', 'amr_navigation_link.py',
+    'amr_motor_uart.py', 'amr_wheel_drive.py', 'amr_firmware_link.py',
+)
+NATIVE_LAPTOP_COMMON_FILES = (
+    'amr_odom_from_joints.py', 'amr_diagnostics.py', 'amr_ground_protocol.py',
+    'amr_motor_uart.py', 'amr_navigation_link.py',
+)
+NATIVE_NAVIGATION_FILES = (
+    'amr_manual_safety.py', 'amr_manual_velocity.py', 'amr_navigation_task.py',
+    'amr_navigation_velocity.py',
+)
+NATIVE_MANUAL_FILES = ('amr_manual_velocity.py',)
+LEGACY_PI_FILES = (
+    'amr_ros2_bridge_v3_3.py', 'amr_ros2_bridge_v3_2.py', 'amr_ros2_bridge_v3_1.py',
+    'amr_ros2_bridge_v3.py', 'amr_ground_protocol.py', 'amr_joint_telemetry.py',
+    'amr_link_metrics.py', 'amr_nav2_peer.py', 'amr_motor_uart.py', 'amr_wheel_drive.py',
+    'amr_firmware_link.py',
+)
+LEGACY_LAPTOP_FILES = (
+    'amr_odom_from_joints.py', 'amr_diagnostics.py', 'amr_ground_protocol.py',
+    'amr_link_metrics.py', 'amr_nav2_peer.py', 'amr_ros2_bridge_v3.py',
+    'amr_ros2_bridge_v3_1.py', 'amr_motor_uart.py', 'tools/amr_cmd_vel_adapter.py',
+)
 
 
 def default_profile():
@@ -109,12 +134,11 @@ def configuration(path, mode, role, overrides=None, *, native=False):
         control = settings.get('control_dir', settings[role + '_control'])
         directory = Path(control).expanduser().resolve()
         if role == 'pi':
-            files = ('amr_navigation_bridge.py', 'amr_diagnostics.py') if native else (
-                'amr_ros2_bridge_v3_3.py', 'tools/amr_cmd_vel_adapter.py')
+            files = NATIVE_PI_FILES if native else LEGACY_PI_FILES
         else:
-            files = ('amr_odom_from_joints.py', 'amr_diagnostics.py')
+            files = NATIVE_LAPTOP_COMMON_FILES if native else LEGACY_LAPTOP_FILES
             if native:
-                files += ('amr_navigation_velocity.py' if mode == 'navigation' else 'amr_manual_velocity.py',)
+                files += NATIVE_NAVIGATION_FILES if mode == 'navigation' else NATIVE_MANUAL_FILES
         for item in files:
             file_path(directory / item)
         settings['control_dir'] = directory

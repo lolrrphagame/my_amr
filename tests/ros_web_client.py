@@ -338,22 +338,25 @@ def main():
             else:
                 raise AssertionError('Excessive speed accepted')
             control.submit('speed', {'value': .045}, owner).result(2.)
-            wait_for(lambda: control.speed == .045, 3.)
+            wait_for(lambda: control.speed == (.045, .25), 3.)
             control.submit('speed', {'value': .05}, owner).result(2.)
-            wait_for(lambda: control.speed == .05, 3.)
+            wait_for(lambda: control.speed == (.05, .25), 3.)
             control.submit('pose', {'pose': dict(x=0., y=0., yaw=0.)}, owner).result(2.)
             time.sleep(.25)
-            route = [dict(x=x, y=0., yaw=0.) for x in (.23, .42, .65)]
+            route = [dict(x=x, y=0., yaw=yaw) for x, yaw in ((.23, .4), (.42, -.4), (.65, 0.))]
             started = time.monotonic()
             control.submit('route', {'poses': route}, owner).result(2.)
+            wait_for(lambda: (monitor.snapshot().get('navigation_task') or {}).get('action')
+                     == 'follow_waypoints', 5.)
             wait_for(lambda: not control.owner and control.last_result, 40.)
             assert control.last_result == 'succeeded', control.last_result
             print(f'PASS native Web route and speed in {time.monotonic() - started:.2f} s', flush=True)
         else:
             control.submit('navigate', {'pose': dict(x=1.55, y=0., yaw=0.)}, owner).result(2.)
             print('Web Goal submitted', flush=True)
-            time.sleep(.8)
-            owner.deadline = time.monotonic() + 1.
+            wait_for(lambda: control.handle and control.handle.accepted
+                     and (monitor.snapshot().get('navigation_task') or {}).get('phase') == 'running'
+                     and monitor.snapshot().get('drive', {}).get('state') == 'RUNNING', 10.)
             control.submit(mode, {}, owner).result(2.)
             if mode == 'stop':
                 stopped = wait_for(lambda: (monitor.snapshot().get('navigation_task') or {}).get('resume_ready'), 12.)

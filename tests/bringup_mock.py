@@ -717,6 +717,19 @@ def run(args):
             wait_for(lambda: 'Navigation ready' in nav_log.read_text(), 37., 'Saved map did not reach Nav2 ready')
             print('PASS verified STOP handover and saved SLAM map loaded into Nav2', flush=True)
             return
+        # Initialize the ROS client before starting the bridge's real-time PTY exchanges.
+        if not (args.startup_only or args.stationary_only or manual_timing or args.scenario == 'idle-lidar-loss'):
+            import rclpy
+            from action_msgs.msg import GoalStatus
+            from nav2_msgs.action import FollowWaypoints, NavigateThroughPoses, NavigateToPose
+            from rclpy.action import ActionClient
+
+            os.environ.update(ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
+                              RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
+            rclpy.init()
+            goal_node = rclpy.create_node('amr_mock_goal_client')
+            client = ActionClient(goal_node, NavigateToPose, '/navigate_to_pose')
+
         robot = launch('robot_bringup', robot_log, env, *common, *pi_args)
         laptop = launch('navigation', laptop_log, env, *common,
                         *nav_args, 'rviz:=true' if args.rviz else 'rviz:=false',
@@ -770,17 +783,7 @@ def run(args):
         assert match
         gate_pid = int(match.group(1))
 
-        if args.scenario != 'idle-lidar-loss':
-            import rclpy
-            from action_msgs.msg import GoalStatus
-            from nav2_msgs.action import FollowWaypoints, NavigateThroughPoses, NavigateToPose
-            from rclpy.action import ActionClient
-
-            os.environ.update(ROS_DOMAIN_ID=str(args.domain), ROS_LOCALHOST_ONLY='0',
-                              RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
-            rclpy.init()
-            goal_node = rclpy.create_node('amr_mock_goal_client')
-            client = ActionClient(goal_node, NavigateToPose, '/navigate_to_pose')
+        if goal_node is not None:
             assert client.wait_for_server(10.)
 
         def response(future, timeout):
@@ -1601,13 +1604,44 @@ def run(args):
             verified_stop()
             idle_ready()
             print('PASS temporary obstacle retained Goal until fresh path', flush=True)
-        elif args.scenario in ('through', 'waypoints'):
-            kind, name = (NavigateThroughPoses, '/navigate_through_poses') if args.scenario == 'through' else (
+        elif args.scenario in ('through', 'through-scan', 'waypoints'):
+            route_mode = args.scenario in ('through', 'through-scan')
+            kind, name = (NavigateThroughPoses, '/navigate_through_poses') if route_mode else (
                 FollowWaypoints, '/follow_waypoints')
             route_client = ActionClient(goal_node, kind, name)
             assert route_client.wait_for_server(5.)
+            native_goals = {}
+            route_ids, active_route_ids = set(), set()
+            if route_mode:
+                from action_msgs.msg import GoalStatusArray
+                from rclpy.qos import qos_profile_action_status_default
+
+                for key, action in (('through', 'navigate_through_poses'),
+                                    ('waypoints', 'follow_waypoints'),
+                                    ('child_pose', 'navigate_to_pose')):
+                    native_goals[key] = False
+                    topic = f'/amr/native/{action}/_action/status'
+
+                    def observe_native(message, key=key):
+                        native_goals[key] |= bool(message.status_list)
+
+                    goal_node.create_subscription(GoalStatusArray, topic, observe_native,
+                                                  qos_profile_action_status_default)
+                def observe_route(message):
+                    active_route_ids.clear()
+                    for entry in message.status_list:
+                        if entry.status in (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+                                            GoalStatus.STATUS_CANCELING):
+                            goal_id = bytes(entry.goal_info.goal_id.uuid)
+                            route_ids.add(goal_id)
+                            active_route_ids.add(goal_id)
+
+                goal_node.create_subscription(
+                    GoalStatusArray, '/amr/native/navigate_through_poses/_action/status',
+                    observe_route, qos_profile_action_status_default)
             request = kind.Goal()
-            for x in (.23, .42, .65):
+            points = (.35, 1.10, 1.65) if args.scenario == 'through-scan' else (.23, .42, .65)
+            for x in points:
                 pose = NavigateToPose.Goal().pose
                 pose.header.frame_id = 'map'
                 pose.pose.position.x = x
@@ -1616,12 +1650,48 @@ def run(args):
             started = time.monotonic()
             handle = response(route_client.send_goal_async(request), 3.)
             assert handle.accepted
-            outcome = response(handle.get_result_async(), 50.)
-            assert outcome.status == GoalStatus.STATUS_SUCCEEDED
-            if kind == FollowWaypoints:
-                assert not outcome.result.missed_waypoints
-            verified_stop()
-            print(f'PASS {name} three points in {time.monotonic() - started:.2f} s', flush=True)
+            pending = handle.get_result_async()
+            if args.scenario == 'through-scan':
+                observed(lambda: retained().get('waypoint') == 2, 35.)
+                assert len(active_route_ids) == 1 and len(route_ids) == 1
+                native_id = next(iter(active_route_ids))
+                operator_started_ns = retained().get('started_ns')
+                scan_pause = Path(env['AMR_MOCK_PAUSE_SCAN'])
+                stale_sample = Path(env['AMR_MOCK_STALE_SCAN'])
+                scan_pause.touch()
+                stale_sample.touch()
+                observed(lambda: (not readiness.get('ready')
+                                  and retained().get('phase') == 'paused'), 3.)
+                verified_stop()
+                count = uart.commands['V']
+                time.sleep(.50)
+                assert not pending.done() and uart.commands['V'] == count
+                scan_pause.unlink()
+                observed(lambda: readiness.get('ready') and uart.commands['V'] > count
+                         and len(active_route_ids) == 1
+                         and retained().get('started_ns') == operator_started_ns, 12.)
+                assert len(route_ids) <= 2, 'Recovery created repeated native route retries'
+                assert retained().get('waypoint') == 2, 'Recovery lost route progress'
+                outcome = response(pending, 70.)
+                assert outcome.status == GoalStatus.STATUS_SUCCEEDED
+                verified_stop()
+                retry = route_ids != {native_id}
+                print('PASS native NavigateThroughPoses retained the operator route across LiDAR hold; '
+                      f'{"Nav2 retry followed an abort" if retry else "the native goal continued"}', flush=True)
+            else:
+                outcome = response(pending, 50.)
+                assert outcome.status == GoalStatus.STATUS_SUCCEEDED
+                if kind == FollowWaypoints:
+                    assert not outcome.result.missed_waypoints
+                verified_stop()
+            if args.scenario == 'through':
+                assert native_goals['through'], 'Route was not dispatched to native NavigateThroughPoses'
+                assert not native_goals['waypoints'] and not native_goals['child_pose'], (
+                    'Route created a redundant FollowWaypoints or child NavigateToPose action')
+                print(f'PASS {name} used native Nav2 action for three points in '
+                      f'{time.monotonic() - started:.2f} s', flush=True)
+            elif args.scenario == 'waypoints':
+                print(f'PASS {name} three points in {time.monotonic() - started:.2f} s', flush=True)
 
         elif args.scenario == 'lifecycle-inactive':
             from nav2_msgs.srv import ManageLifecycleNodes
@@ -1876,7 +1946,7 @@ if __name__ == '__main__':
         parser.add_argument('--scenario',
                             choices=('continuous', 'multi', 'master-cycle', 'pi-restart', 'supervisor-restart',
                                      'source-loss', 'transport-loss', 'lidar-loss',
-                                     'idle-lidar-loss', 'long', 'idle', 'through', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
+                                     'idle-lidar-loss', 'long', 'idle', 'through', 'through-scan', 'waypoints', 'curve', 'replan', *PATH_SCENARIOS,
                                      'lifecycle-inactive', *WEB_SCENARIOS, 'recovery', 'auto-recovery', 'delayed-result', 'bridge-flap', 'bridge-status-gap', 'visualization', 'turn-resume', 'narrow', 'obstacle-recovery', 'manual-mapping', 'manual-web', 'manual-keyboard-ui', *WAYPOINT_SCENARIOS,
                                      'localization-recovery'),
                             default='multi')
