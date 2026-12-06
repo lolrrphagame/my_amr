@@ -1,26 +1,36 @@
-## Physical AMR bringup
+# my_amr
 
-The [Quick Start](QUICK_START.md) runs ROS 2 Humble on the Pi and Laptop using
-the Dashboard launcher and the shared LAN configuration at
-`~/.config/pbl4/lan.env`. The
-[master acceptance report](docs/MASTER_ACCEPTANCE.md) records the control
-path, regression results, physical test limits and rollback.
+ROS 2 Humble bringup and robot-description package for the PBL4 differential-drive AMR.
 
-Nav2 uses NavFn and the Feasible RPP plugin on the Laptop. A local velocity
-node gates the controller's output on live feedback and the selected human
-interface. The Pi checks the DDS writer, command stamps and deadman before
-sending UART commands to the ESP32. Both hosts and the optional Web
-Dashboard share domain 42. The Pi build uses
-`-DAMR_BUILD_NAV_CONTROLLER=OFF`.
+## Supported workflows
 
-Use **AMR Drive** in RViz to check motion readiness. Web control uses the
-same native actions with a live browser lease. Mapping and commissioning
-retain their original separate launch modes.
+- **Simulation:** the simulation launch starts the robot description, controllers, and Gazebo support.
+- **Mapping:** the mapping launch starts the supported SLAM and RViz configuration.
+- **Navigation:** the laptop and Raspberry Pi launch paths use the existing Nav2 stack, native velocity admission, UART bridge, odometry, and diagnostics.
+- **Diagnostics:** use the dedicated diagnostics launch or the opt-in tracing described in the operational documentation.
 
-## Robot Package Template
+For physical operation, follow the [PBL4 quick start](QUICK_START.md). The Dashboard repository contains the [ROS 2 architecture audit](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/ROS2_ARCHITECTURE_AUDIT.md), [diagnostics guide](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/ROS2_DIAGNOSTICS.md), [master acceptance record](docs/MASTER_ACCEPTANCE.md), and [deployment and rollback procedure](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/acceptance/phase7a6/DEPLOYMENT_AND_ROLLBACK.md).
 
-This is a GitHub template. You can make your own copy by clicking the green "Use this template" button.
+The robot has a master power switch and no independent hardware emergency stop. Preserve the existing safety checks and verify the final stationary STOP before closing a bringup.
 
-It is recommended that you keep the repo/package name the same, but if you do change it, ensure you do a "Find all" using your IDE (or the built-in GitHub IDE by hitting the `.` key) and rename all instances of `my_amr` to whatever your project's name is.
+## Build and test
 
-Note that each directory currently has at least one file in it to ensure that git tracks the files (and, consequently, that a fresh clone has direcctories present for CMake to find). These example files can be removed if required (and the directories can be removed if `CMakeLists.txt` is adjusted accordingly).
+From a ROS 2 Humble environment:
+
+    source /opt/ros/humble/setup.bash
+    cd ~/dev_ws
+    colcon build --symlink-install --packages-select my_amr
+    colcon test --packages-select my_amr
+    colcon test-result --verbose
+
+Launch and configuration tests require the package dependencies listed in **package.xml**. The package installs its launch files, supported RViz configurations, robot description, maps/configuration resources, and bringup helpers through **CMakeLists.txt**.
+
+## Current package areas
+
+- **launch/** contains simulation, mapping, navigation, robot-state, and diagnostics launch entry points.
+- **amr_bringup/** contains supervised Pi and laptop process setup.
+- **description/** contains the active URDF/Xacro model and ros2_control configuration.
+- **config/** contains active SLAM, Nav2, AMCL, controller, and RViz settings.
+- **tests/** contains mock bringup, supervision, activation, and diagnostics dependency coverage.
+
+Use **main** for current checkout instructions. Historical phase records retain their original context and pin their source revisions where a checkout command is required.

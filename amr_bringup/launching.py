@@ -35,7 +35,7 @@ from launch_ros.actions import Node
 
 from .settings import (
     MODES, NAV_ARGUMENTS, PUBLIC_ARGUMENTS, ROBOT_ARGUMENTS, SHARE, configuration, default_profile,
-    file_path, lock_launch, log_directory, ros_environment, yaml_mapping,
+    file_path, lock_launch, log_directory, ros_environment,
 )
 
 

@@ -1,7 +1,8 @@
 # PBL4 AMR quick start
 
 Use an Ubuntu desktop terminal for RViz. Close previous bringups and keep the
-physical E-stop accessible. Open the three main terminals on the Laptop in
+master power switch accessible; this robot has no independent hardware
+emergency-stop circuit. Open the three main terminals on the Laptop in
 `~/Projects/PBL4_Dashboard`. The launcher uses `~/.config/pbl4/lan.env` for
 the Pi, Laptop, DDS profile and HTTPS origin. Run `./amr-network.sh check`
 before enabling motion. See [offline LAN and Tenda quick start](https://github.com/lolrrphagame/RobotAMR_WebDashboard/blob/main/QUICK_START.md)

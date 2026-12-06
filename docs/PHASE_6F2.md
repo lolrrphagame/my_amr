@@ -32,7 +32,7 @@ In navigation mode, use `ros2 run my_amr activate --refine-amcl`. Combine it wit
 
 ## Incremental deployment
 
-Use both Phase 6F.2 working trees on `phase6f1-bringup`. Close the live stack and verify STOP before copying files. The Pi backup created for the first update is `~/amr-phase6f2-predeploy.IKqpbV`. The following commands back up the current deployment on each subsequent update.
+Historical note: the Phase 6F.2 deployment used the `phase6f1-bringup` branch name at that time. Close the live stack and verify STOP before copying files. The Pi backup created for the first update is `~/amr-phase6f2-predeploy.IKqpbV`. The following commands back up the current deployment on each subsequent update.
 
 ```bash
 set -e

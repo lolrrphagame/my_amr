@@ -4,7 +4,7 @@
 
 | Component | Laptop audit and baseline |
 | --- | --- |
-| Repositories | `~/dev_ws/src/my_amr` began clean at `ee48a42` on `main`. `~/amr_phase_v3_work/ESP32_AMR` began clean at `1dbf01f` on `phase6d-nav2-stable`. Both now have a local `phase6f1-bringup` branch. |
+| Repositories | `~/dev_ws/src/my_amr` began clean at `ee48a42` on `main`. `~/amr_phase_v3_work/ESP32_AMR` began clean at `1dbf01f` on `phase6d-nav2-stable`. At the time of this Phase 6F.1 record, both working trees had a local `phase6f1-bringup` branch. |
 | Active laptop profiles | The deployed `~/dev_ws/config` and `~/dev_ws/maps` sit outside both repositories. AMCL uses `base_link`, `/scan`, a 0.5 s transform tolerance and explicit initial pose. `nav2_amr_real.yaml` differs from `nav2_amr.yaml` by the absolute path to `navigate_amr_safe.xml`. The real profile and the tree are packaged copies, with the same planner, controller, inflation, collision check and recovery behavior. Launch resolves the tree to an absolute path. The original profiles and four map/image pairs remain in place. |
 | SLAM | The workspace, control checkout and its parent all contain the same `slam_amr.yaml`. The package uses this baseline. `slam_school_fast.yaml` has a 1 s map update interval and 0.2 s minimum scan interval instead of 2 s and 0.5 s. It remains available through `slam_params:=`. |
 | Description and LiDAR | The real Xacro loads the chassis, `laser_frame` and camera, with simulation plugins off. Physical odometry still uses 0.0435 m wheel radius, 0.300 m separation and the existing encoder conversion. The legacy standalone LiDAR launch forces `Standard`. The working procedure omitted the parameter and checked for the driver's `Sensitivity` selection. The new Pi launch leaves it unset by default. |
@@ -110,8 +110,8 @@ set -e
 amr_pi=ubuntu@192.168.50.11
 amr_ws="$HOME/dev_ws"
 amr_control="$HOME/amr_phase_v3_work/ESP32_AMR"
-git -C "$amr_ws/src/my_amr" switch phase6f1-bringup
-git -C "$amr_control" switch phase6f1-bringup
+git -C "$amr_ws/src/my_amr" switch --detach 533e427d8ccb7392685c7e9abada650f44fce160
+git -C "$amr_control" switch --detach 671bcf40eb0459d20bd5084ca0584da1fdd8df3c
 
 source /opt/ros/humble/setup.bash
 cd "$amr_ws"

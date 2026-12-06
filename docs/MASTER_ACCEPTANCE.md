@@ -390,7 +390,8 @@ runs on the same Laptop and under the same Linux user as the Nav2 source.
 RViz motion requests are canceled in Web mode. Dashboard-tagged requests
 are canceled in standard RViz mode.
 
-The Dashboard submits native NavigateToPose and NavigateThroughPoses.
+The Dashboard submits native NavigateToPose actions for single goals and
+FollowWaypoints actions for saved routes.
 The browser stores its own named points, ordering and Home. Operator
 controls include map selection, AMCL Initial Pose, Goal, route, Go Home,
 Cancel, STOP and the stationary Nav2 cap settings 0.045/0.050 m/s.
@@ -542,7 +543,7 @@ had produced a straight path. NavFn detoured and the goal succeeded.
 | Verified E-stop behavior | Mock contact allowed native continuation across three short LiDAR interruptions. Opening the contact during a hold latched the fault and prevented motion. |
 | Operator Cancel, STOP and link loss | Cancellation, explicit STOP, an interrupted DDS command link and a lost authenticated WebSocket discarded a paused task without motion replay. |
 | RViz and native actions | The RViz GoalTool launched a goal in X11. Ten goals and a three-point `FollowWaypoints` mission succeeded. A separate paused `FollowWaypoints` test also passed with the active RViz panel lease. |
-| Same three coordinates and heading | `FollowWaypoints` completed in 21.94 s and `NavigateThroughPoses` in 14.91 s on the mock room map, each with x = 0.23, 0.42 and 0.65 m, y = 0 and yaw = 0. The Dashboard keeps `NavigateThroughPoses` and ran the same three points in 19.08 s. Its authenticated WebSocket test verified explicit Resume without a monitored contact. |
+| Same three coordinates and heading | `FollowWaypoints` completed in 21.94 s and `NavigateThroughPoses` in 14.91 s on the mock room map, each with x = 0.23, 0.42 and 0.65 m, y = 0 and yaw = 0. The earlier Dashboard comparison recorded `NavigateThroughPoses` at 19.08 s; the current Dashboard saved-route action is `FollowWaypoints`. Its authenticated WebSocket test verified explicit Resume without a monitored contact. |
 | Pi4 ARM64 deployment and stationary check | The built overlay and bridge are active at the canonical Pi paths. The check connected the bridge to a PTY and the LiDAR driver to real hardware. The LiDAR reported Sensitivity at 8 kHz and published `laser_frame` scans with 1080 beams and `range_max=12.0`. The PTY observed zero ARM or velocity commands and verified final STOP. |
 | Real robot motion | Operational acceptance of physical motor movement, obstacle clearance and repeated route completion remains pending. |
 
