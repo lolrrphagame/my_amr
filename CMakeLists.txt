@@ -67,8 +67,11 @@ install(
   DIRECTORY config description launch worlds
   DESTINATION share/${PROJECT_NAME}
 )
+install(FILES tests/fixtures/qr_phase8a_payload.png
+  DESTINATION share/${PROJECT_NAME}/qr_fixtures)
 ament_python_install_package(amr_bringup)
 install(PROGRAMS scripts/activate scripts/amr_bringup_pi scripts/amr_bringup_health scripts/amr_save_map
+  scripts/amr_qr_detector.py
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

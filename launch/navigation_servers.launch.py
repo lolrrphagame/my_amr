@@ -25,7 +25,8 @@ SERVERS = (
     ('nav2_controller', 'controller_server', [('cmd_vel', '/amr/nav2_cmd_vel')]),
     ('nav2_smoother', 'smoother_server', []),
     ('nav2_planner', 'planner_server', []),
-    ('nav2_behaviors', 'behavior_server', []),
+    # The velocity gate forwards this topic only while BackUp runs for an active mission.
+    ('nav2_behaviors', 'behavior_server', [('cmd_vel', '/amr/nav2_backup_cmd_vel')]),
     ('nav2_bt_navigator', 'bt_navigator', []),
     ('nav2_waypoint_follower', 'waypoint_follower', []),
 )

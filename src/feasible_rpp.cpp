@@ -68,7 +68,19 @@ public:
       }
     }
     if (!final_heading) {
+      // Stock RPP leaves an in-place rotation as soon as the error drops below
+      // the angle that started it. The wheel floor then limits steering, the
+      // error grows again and rotation restarts. Every change between rotation
+      // and translation costs a measured STOP of over a second, so finish the
+      // rotation once it has started.
+      const auto now = clock_->now();
+      if (last_command_.nanoseconds() == 0 || now - last_command_ > rclcpp::Duration::from_seconds(0.5)) {
+        rotating_ = false;
+      }
+      last_command_ = now;
+      const RotationExit rotation_exit(mutex_, rotate_to_heading_min_angle_, rotating_);
       command = RegulatedPurePursuitController::computeVelocityCommands(pose, speed, goal_checker);
+      rotating_ = command.twist.linear.x == 0.0 && command.twist.angular.z != 0.0;
     }
 
     std::lock_guard<std::mutex> parameters_lock(mutex_);
@@ -117,7 +129,37 @@ public:
   }
 
 private:
+  /// Lower the rotation threshold for one control cycle, also if that cycle throws.
+  class RotationExit
+  {
+  public:
+    RotationExit(std::mutex & mutex, double & angle, bool rotating)
+    : mutex_(mutex), angle_(angle), rotating_(rotating)
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      configured_ = angle_;
+      if (rotating_) {
+        angle_ = std::min(configured_, 0.10);
+      }
+    }
+    ~RotationExit()
+    {
+      if (rotating_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        angle_ = configured_;
+      }
+    }
+
+  private:
+    std::mutex & mutex_;
+    double & angle_;
+    const bool rotating_;
+    double configured_;
+  };
+
   bool final_heading_{false};
+  bool rotating_{false};
+  rclcpp::Time last_command_{0, 0, RCL_ROS_TIME};
 };
 }  // namespace my_amr
 

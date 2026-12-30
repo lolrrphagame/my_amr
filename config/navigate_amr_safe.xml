@@ -2,22 +2,43 @@
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="3">
       <PipelineSequence>
-        <!-- Replan for a new goal or an invalid path. -->
+        <!-- Replan for a new goal or an invalid path. While the path is still
+             valid, also look for a better one every 3 s, so a detour ends once
+             the obstacle has gone. A failed optional replan keeps the old path. -->
         <RateController hz="1.0">
           <Fallback>
-            <ReactiveSequence>
+            <Sequence>
               <Inverter>
                 <GlobalUpdatedGoal/>
               </Inverter>
               <IsPathValid path="{path}"/>
-            </ReactiveSequence>
+              <Fallback>
+                <GoalReached goal="{goal}" global_frame="map" robot_base_frame="base_link"/>
+                <Inverter>
+                  <PathExpiringTimer seconds="3" path="{path}"/>
+                </Inverter>
+                <Sequence>
+                  <ComputePathToPose goal="{goal}" path="{candidate}" planner_id="GridBased"/>
+                  <TruncatePathLocal input_path="{candidate}" output_path="{path}" robot_frame="base_link"
+                                     distance_forward="1000.0" distance_backward="1000.0"/>
+                </Sequence>
+                <AlwaysSuccess/>
+              </Fallback>
+            </Sequence>
             <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
           </Fallback>
         </RateController>
         <FollowPath path="{path}" controller_id="FollowPath"/>
       </PipelineSequence>
-      <!-- Let the obstacle layer update before retrying. This behavior is stationary. -->
-      <Wait wait_duration="1.0"/>
+      <!-- On failure (blocked path, no progress or a short sensor gap): stand
+           still so the obstacle layer updates, back away 10 cm, then plan
+           again. A refused BackUp (obstacle behind) must not end the mission. -->
+      <Sequence>
+        <Wait wait_duration="1.0"/>
+        <ForceSuccess>
+          <BackUp backup_dist="0.1" backup_speed="0.045" time_allowance="5.0"/>
+        </ForceSuccess>
+      </Sequence>
     </RecoveryNode>
   </BehaviorTree>
 </root>

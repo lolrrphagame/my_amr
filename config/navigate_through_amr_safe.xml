@@ -1,22 +1,33 @@
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <PipelineSequence>
-      <!-- Keep reporting passed points even when the path is still valid. -->
-      <RateController hz="1.0">
-        <ReactiveSequence>
-          <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.12"/>
-          <Fallback>
-            <ReactiveSequence>
-              <Inverter>
-                <GlobalUpdatedGoal/>
-              </Inverter>
-              <IsPathValid path="{path}"/>
-            </ReactiveSequence>
-            <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>
-          </Fallback>
-        </ReactiveSequence>
-      </RateController>
-      <FollowPath path="{path}" controller_id="FollowPath"/>
-    </PipelineSequence>
+    <RecoveryNode number_of_retries="3">
+      <PipelineSequence>
+        <!-- Keep reporting passed points even when the path is still valid. -->
+        <RateController hz="1.0">
+          <ReactiveSequence>
+            <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.12"/>
+            <Fallback>
+              <ReactiveSequence>
+                <Inverter>
+                  <GlobalUpdatedGoal/>
+                </Inverter>
+                <IsPathValid path="{path}"/>
+              </ReactiveSequence>
+              <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>
+            </Fallback>
+          </ReactiveSequence>
+        </RateController>
+        <FollowPath path="{path}" controller_id="FollowPath"/>
+      </PipelineSequence>
+      <!-- On failure (blocked path, no progress or a short sensor gap): stand
+           still so the obstacle layer updates, back away 10 cm, then plan
+           again. A refused BackUp (obstacle behind) must not end the mission. -->
+      <Sequence>
+        <Wait wait_duration="1.0"/>
+        <ForceSuccess>
+          <BackUp backup_dist="0.1" backup_speed="0.045" time_allowance="5.0"/>
+        </ForceSuccess>
+      </Sequence>
+    </RecoveryNode>
   </BehaviorTree>
 </root>
